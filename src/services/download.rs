@@ -10,7 +10,7 @@ use zip::ZipArchive;
 use super::AppState;
 use super::API_BASE_PATH;
 use crate::cache::BeatmapCacheEntry;
-use crate::config::ChartMatch;
+use crate::config::{ChartMatch, ServerConfig};
 use crate::models::*;
 use crate::osu_parser;
 use crate::services::capacity;
@@ -18,6 +18,30 @@ use crate::services::capacity;
 // ---------------------------------------------------------------------------
 // Internal: download
 // ---------------------------------------------------------------------------
+
+fn api_base_url(server: &ServerConfig) -> String {
+    if let Some(base) = server
+        .public_base_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return format!("{}/{}", base.trim_end_matches('/'), API_BASE_PATH);
+    }
+
+    let scheme = if server.tls_cert.is_some() { "https" } else { "http" };
+    let port = server.port;
+
+    let h = &server.host;
+    let host_port = if h.parse::<std::net::Ipv6Addr>().is_ok() {
+        format!("[{}]:{}", h, port)
+    } else if scheme == "https" && port == 443 || scheme == "http" && port == 80 {
+        h.to_string()
+    } else {
+        format!("{}:{}", h, port)
+    };
+    format!("{}://{}/{}", scheme, host_port, API_BASE_PATH)
+}
 
 pub(super) async fn do_download_with_entry(
     state: &AppState,
@@ -49,18 +73,7 @@ pub(super) async fn do_download_with_entry(
         }
     }
 
-    let scheme = if state.config.server.tls_cert.is_some() { "https" } else { "http" };
-    let port = state.config.server.port;
-
-    let h = &state.config.server.host;
-    let host_port = if h.parse::<std::net::Ipv6Addr>().is_ok() {
-        format!("[{}]:{}", h, port)
-    } else if scheme == "https" && port == 443 || scheme == "http" && port == 80 {
-        h.to_string()
-    } else {
-        format!("{}:{}", h, port)
-    };
-    let base_url = format!("{}://{}/{}", scheme, host_port, API_BASE_PATH);
+    let base_url = api_base_url(&state.config.server);
 
     build_download_items(
         &osz_path,
@@ -389,4 +402,77 @@ pub(super) async fn get_beatmap_entry(
 
     state.beatmap_cache.put(beatmap_id, entry.clone());
     Ok(entry)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+
+    fn server_config(yaml: &str) -> ServerConfig {
+        let config: Config = serde_yaml::from_str(yaml).unwrap();
+        config.server
+    }
+
+    fn config_with_server(server: &str) -> ServerConfig {
+        let yaml = format!(
+            "{}\nmalody:\n  server:\n    tmp: /tmp\n  osu:\n    clientID: 0\n    clientSecret: \"\"\n",
+            server
+        );
+        server_config(&yaml)
+    }
+
+    #[test]
+    fn public_base_url_overrides_listen_port_and_scheme() {
+        let server = config_with_server(
+            "server:\n  listen_addr: 127.0.0.1\n  port: 8081\n  host: localhost\n  public_base_url: https://o2m.1000255.xyz/",
+        );
+        assert_eq!(
+            api_base_url(&server),
+            "https://o2m.1000255.xyz/api/store"
+        );
+    }
+
+    #[test]
+    fn public_base_url_with_port_and_no_slash() {
+        let server = config_with_server(
+            "server:\n  public_base_url: http://example.com:9000\n",
+        );
+        assert_eq!(api_base_url(&server), "http://example.com:9000/api/store");
+    }
+
+    #[test]
+    fn falls_back_to_host_port_and_tls_when_no_public_base_url() {
+        let http = config_with_server(
+            "server:\n  listen_addr: 127.0.0.1\n  port: 8081\n  host: malody.example.com\n",
+        );
+        assert_eq!(api_base_url(&http), "http://malody.example.com:8081/api/store");
+
+        let https = config_with_server(
+            "server:\n  port: 443\n  host: malody.example.com\n  tls_cert: cert.pem\n  tls_key: key.pem\n",
+        );
+        assert_eq!(api_base_url(&https), "https://malody.example.com/api/store");
+
+        let ipv6 = config_with_server(
+            "server:\n  port: 8081\n  host: ::1\n",
+        );
+        assert_eq!(api_base_url(&ipv6), "http://[::1]:8081/api/store");
+    }
+
+    #[test]
+    fn listen_socket_addr_uses_listen_addr_and_port() {
+        let server = config_with_server(
+            "server:\n  listen_addr: 127.0.0.1\n  port: 8081\n  host: localhost\n",
+        );
+        assert_eq!(
+            server.listen_socket_addr().unwrap(),
+            "127.0.0.1:8081".parse::<std::net::SocketAddr>().unwrap()
+        );
+
+        let default = config_with_server("server:\n  host: localhost\n");
+        assert_eq!(
+            default.listen_socket_addr().unwrap(),
+            "[::]:8081".parse::<std::net::SocketAddr>().unwrap()
+        );
+    }
 }

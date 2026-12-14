@@ -55,8 +55,10 @@ All settings in `application.yml`, overridable via environment variables.
 
 ```yaml
 server:
+  listen_addr: "::"                 # bind address ("::", "0.0.0.0", "127.0.0.1")
   port: 8081                        # listen port
-  host: localhost                   # public hostname for resources
+  host: localhost                   # fallback public hostname for download URLs
+  # public_base_url: https://malody.example.com  # public origin; overrides host/port/scheme inference
   # tls_cert: /path/to/cert.pem     # TLS certificate
   # tls_key: /path/to/key.pem       # TLS private key
 
@@ -78,6 +80,19 @@ malody:
 ### HTTPS
 
 Set both `tls_cert` and `tls_key` to enable HTTPS.
+
+### Reverse Proxy
+
+When running behind Nginx (or another proxy), set `listen_addr` to the local bind address and `public_base_url` to the externally reachable origin. Download URLs use `public_base_url` directly instead of inferring scheme/host/port:
+
+```yaml
+server:
+  listen_addr: "127.0.0.1"
+  port: 8081
+  public_base_url: "https://o2m.example.com"
+```
+
+When `public_base_url` is unset, URLs fall back to the previous behavior using `host`, `port`, and `tls_cert`.
 
 ### Client Auth
 

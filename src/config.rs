@@ -1,3 +1,5 @@
+use std::net::{IpAddr, SocketAddr};
+
 use anyhow::{Context, Result};
 use serde::Deserialize;
 
@@ -9,12 +11,22 @@ pub struct Config {
 
 #[derive(Deserialize, Clone, Debug)]
 pub struct ServerConfig {
+    /// IP address to bind the listener to. Defaults to `::` (all interfaces).
+    /// Examples: `127.0.0.1`, `0.0.0.0`, `::`
+    #[serde(default = "default_listen_addr")]
+    pub listen_addr: String,
     #[serde(default = "default_port")]
     pub port: u16,
-    /// Public hostname for download URLs. Required.
+    /// Public hostname for download URLs when `public_base_url` is not set.
+    /// Required unless `public_base_url` is configured.
     /// Examples: `malody.example.com`, `192.168.1.100`,`::1`
     #[serde(default)]
     pub host: String,
+    /// Full public origin (scheme + host + optional port) used to build client
+    /// download URLs, e.g. `https://o2m.example.com` behind a reverse proxy.
+    /// When set, scheme/port/host inference is skipped.
+    #[serde(default)]
+    pub public_base_url: Option<String>,
     /// Path to TLS certificate (PEM). Enables HTTPS when both cert and key are set.
     #[serde(default)]
     pub tls_cert: Option<String>,
@@ -99,6 +111,10 @@ pub enum ChartMatch {
     BeatmapId,
 }
 
+fn default_listen_addr() -> String {
+    "::".to_string()
+}
+
 fn default_port() -> u16 {
     8081
 }
@@ -163,6 +179,24 @@ impl MaxOszSize {
     }
 }
 
+impl ServerConfig {
+    /// Parse the bind address + port into a socket address.
+    pub fn listen_socket_addr(&self) -> Result<SocketAddr> {
+        let raw = self.listen_addr.trim();
+        let addr = raw
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(raw);
+        let ip: IpAddr = addr.parse().with_context(|| {
+            format!(
+                "invalid server.listen_addr {:?}: expected an IP address such as 127.0.0.1, 0.0.0.0 or ::",
+                self.listen_addr
+            )
+        })?;
+        Ok(SocketAddr::new(ip, self.port))
+    }
+}
+
 impl Config {
     /// Load configuration from a YAML file, with env var overrides.
     ///
@@ -171,7 +205,9 @@ impl Config {
     /// Env vars override YAML values:
     /// - `OSU_CLIENT_ID` → `malody.osu.clientID`
     /// - `OSU_CLIENT_SECRET` → `malody.osu.clientSecret`
+    /// - `SERVER_LISTEN_ADDR` → `server.listen_addr`
     /// - `SERVER_PORT` → `server.port`
+    /// - `SERVER_PUBLIC_BASE_URL` → `server.public_base_url`
     pub fn load() -> Result<Self> {
         let config_path =
             std::env::var("CONFIG_PATH").unwrap_or_else(|_| "application.yml".to_string());
@@ -183,10 +219,16 @@ impl Config {
             .with_context(|| format!("Failed to parse config file '{}'", config_path))?;
 
         // Environment variable overrides
+        if let Ok(listen_addr) = std::env::var("SERVER_LISTEN_ADDR") {
+            config.server.listen_addr = listen_addr;
+        }
         if let Ok(port) = std::env::var("SERVER_PORT") {
             config.server.port = port
                 .parse()
                 .context("SERVER_PORT must be a valid u16")?;
+        }
+        if let Ok(public_base_url) = std::env::var("SERVER_PUBLIC_BASE_URL") {
+            config.server.public_base_url = Some(public_base_url);
         }
         if let Ok(client_id) = std::env::var("OSU_CLIENT_ID") {
             config.malody.osu.client_id = Some(client_id
@@ -231,8 +273,27 @@ impl Config {
         if self.server.port == 0 {
             anyhow::bail!("Server port must not be 0");
         }
-        if self.server.host.is_empty() {
-            anyhow::bail!("server.host is required — set it to your server's public IP or domain");
+        self.server.listen_socket_addr()?;
+        let public_base_url = self
+            .server
+            .public_base_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(base) = public_base_url {
+            let rest = base
+                .strip_prefix("https://")
+                .or_else(|| base.strip_prefix("http://"));
+            if rest.map_or(true, str::is_empty) {
+                anyhow::bail!(
+                    "server.public_base_url must be an http:// or https:// URL, got {:?}",
+                    base
+                );
+            }
+        } else if self.server.host.is_empty() {
+            anyhow::bail!(
+                "server.host is required when server.public_base_url is not set — set it to your server's public IP or domain"
+            );
         }
         match (&self.server.tls_cert, &self.server.tls_key) {
             (Some(_), None) => anyhow::bail!("tls_key is required when tls_cert is set"),

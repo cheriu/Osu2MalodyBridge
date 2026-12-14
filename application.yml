@@ -1,6 +1,8 @@
 server:
+  listen_addr: "::"  # bind address: "::" (all interfaces), "0.0.0.0", or "127.0.0.1"
   port: 8081
-  host: localhost  # required: public IP or domain for download URLs,examples: `malody.example.com`, `192.168.1.100`,`::1`
+  host: localhost  # fallback public host for download URLs when public_base_url is unset
+  # public_base_url: "https://o2m.example.com"  # public origin for download URLs (recommended behind reverse proxy)
   # tls_cert: "/path/to/cert.pem"  # enable HTTPS (both cert + key required)
   # tls_key: "/path/to/key.pem"
 malody:

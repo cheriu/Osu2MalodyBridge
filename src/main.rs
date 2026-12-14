@@ -33,20 +33,20 @@ async fn main() -> anyhow::Result<()> {
     let state = Arc::new(AppState::new(config.clone(), osu));
     let app = create_router(state);
 
-    let listen_addr = format!("[::]:{}", config.server.port);
+    let listen_addr = config.server.listen_socket_addr()?;
 
     match (&config.server.tls_cert, &config.server.tls_key) {
         (Some(cert), Some(key)) => {
             info!("Starting HTTPS server on {}", listen_addr);
             let tls_config =
                 axum_server::tls_rustls::RustlsConfig::from_pem_file(cert, key).await?;
-            axum_server::bind_rustls(listen_addr.parse()?, tls_config)
+            axum_server::bind_rustls(listen_addr, tls_config)
                 .serve(app.into_make_service())
                 .await?;
         }
         _ => {
             info!("Starting HTTP server on {}", listen_addr);
-            let listener = tokio::net::TcpListener::bind(&listen_addr).await?;
+            let listener = tokio::net::TcpListener::bind(listen_addr).await?;
             axum::serve(listener, app).await?;
         }
     }

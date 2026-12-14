@@ -54,8 +54,10 @@
 
 ```yaml
 server:
+  listen_addr: "::"                 # 监听地址 ("::"、"0.0.0.0" 或 "127.0.0.1")
   port: 8081                        # 监听端口
-  host: localhost                 # 下载谱面资源公开域名
+  host: localhost                   # 未配置 public_base_url 时的公开下载域名
+  # public_base_url: https://malody.example.com  # 公开访问地址；设置后不再由 host/port/scheme 推断
   # tls_cert: /path/to/cert.pem     # HTTPS 证书
   # tls_key: /path/to/key.pem       # HTTPS 密钥
 
@@ -77,6 +79,19 @@ malody:
 ### HTTPS
 
 同时设置 `server.tls_cert` 和 `server.tls_key` 即可启用 HTTPS。
+
+### 反向代理
+
+放在 Nginx 等反向代理后面时，将 `listen_addr` 设为本地监听地址，并将 `public_base_url` 设为外部可访问地址。下载 URL 会直接使用 `public_base_url`，不再根据端口和 TLS 配置推断：
+
+```yaml
+server:
+  listen_addr: "127.0.0.1"
+  port: 8081
+  public_base_url: "https://o2m.example.com"
+```
+
+未配置 `public_base_url` 时保持原有行为，使用 `host`、`port` 和 `tls_cert` 推断。
 
 ### 客户端验证
 

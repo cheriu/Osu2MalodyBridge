@@ -116,6 +116,21 @@ fn starts_with_json_error(path: &Path) -> bool {
     matches!(file.read(&mut first), Ok(1)) && first[0] == b'{'
 }
 
+/// Build the chart download filename from osu! metadata while removing
+/// path separators and other characters that clients cannot use in filenames.
+fn chart_filename(version: &str, stars: f32) -> String {
+    let raw = format!("{} R.{}.osu", version, stars);
+    raw.chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
 pub(super) fn build_download_items(
     osz_path: &Path,
     beatmap: &BeatmapCacheEntry,
@@ -142,7 +157,7 @@ pub(super) fn build_download_items(
 
     Ok(vec![
         DownloadItem {
-            name: format!("{} R.{}.osu", beatmap.version, beatmap.stars),
+            name: chart_filename(&beatmap.version, beatmap.stars),
             hash: beatmap.checksum.clone(),
             file: format!("{}/{}?type=chart{}", base_url, beatmap.map_id, auth),
         },
@@ -380,10 +395,10 @@ fn prepare_resource(
         .map_err(|e| (404, format!("Chart file not found: {:?}", e)))?;
 
     let (entry_index, filename) = match kind {
-        ResourceType::Chart => {
-            let filename = format!("{} R.{}.osu", beatmap_entry.version, beatmap_entry.stars);
-            (chart_index, filename)
-        }
+        ResourceType::Chart => (
+            chart_index,
+            chart_filename(&beatmap_entry.version, beatmap_entry.stars),
+        ),
         ResourceType::Audio => {
             let osu_str = String::from_utf8_lossy(&osu_content);
             let audio_name = osu_parser::parse_audio_filename(&osu_str)
@@ -670,6 +685,16 @@ mod tests {
             default.listen_socket_addr().unwrap(),
             "[::]:8081".parse::<std::net::SocketAddr>().unwrap()
         );
+    }
+
+    #[test]
+    fn chart_filename_removes_path_and_reserved_chars() {
+        let name = chart_filename("Art of Life // 5K+1 Hard", 2.83245);
+        assert_eq!(name, "Art of Life __ 5K+1 Hard R.2.83245.osu");
+        assert!(!name.contains('/'));
+
+        let name = chart_filename("a/b\\c:d*e?f\"g<h>i|j\nk", 1.0);
+        assert_eq!(name, "a_b_c_d_e_f_g_h_i_j_k R.1.osu");
     }
 
     #[test]

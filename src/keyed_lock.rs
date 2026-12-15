@@ -1,13 +1,20 @@
 use std::collections::HashMap;
 use std::hash::Hash;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 
-/// Per-key async mutexes. Entries are removed when the last holder/waiters
-/// for a key are gone, so the map does not grow with historical keys.
+struct LockEntry {
+    mutex: Arc<AsyncMutex<()>>,
+    users: AtomicUsize,
+}
+
+/// Per-key async mutexes. Entries are reference-counted for both holders and
+/// waiters, so a waiter future cancelled while waiting still releases and
+/// cleans up its map entry.
 pub struct KeyedLocks<K> {
-    map: Mutex<HashMap<K, Arc<AsyncMutex<()>>>>,
+    map: Mutex<HashMap<K, Arc<LockEntry>>>,
 }
 
 impl<K> KeyedLocks<K>
@@ -20,20 +27,45 @@ where
         }
     }
 
+    fn acquire_entry(&self, key: &K) -> Arc<LockEntry> {
+        let mut map = self.map.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = map.get(key).cloned().unwrap_or_else(|| {
+            let entry = Arc::new(LockEntry {
+                mutex: Arc::new(AsyncMutex::new(())),
+                users: AtomicUsize::new(0),
+            });
+            map.insert(key.clone(), entry.clone());
+            entry
+        });
+        entry.users.fetch_add(1, Ordering::AcqRel);
+        entry
+    }
+
+    fn release_entry(&self, key: &K, entry: &Arc<LockEntry>) {
+        let mut map = self.map.lock().unwrap_or_else(|e| e.into_inner());
+        if entry.users.fetch_sub(1, Ordering::AcqRel) == 1
+            && map
+                .get(key)
+                .is_some_and(|existing| Arc::ptr_eq(existing, entry))
+        {
+            map.remove(key);
+        }
+    }
+
     pub async fn lock(&self, key: K) -> KeyedLockGuard<'_, K> {
-        let mutex = {
-            let mut map = self.map.lock().unwrap_or_else(|e| e.into_inner());
-            map.get(&key).cloned().unwrap_or_else(|| {
-                let mutex = Arc::new(AsyncMutex::new(()));
-                map.insert(key.clone(), mutex.clone());
-                mutex
-            })
+        let entry = self.acquire_entry(&key);
+        let mut pending = PendingWait {
+            locks: self,
+            key: key.clone(),
+            entry: Some(entry),
         };
-        let guard = mutex.clone().lock_owned().await;
+        let mutex = pending.entry.as_ref().expect("entry present").mutex.clone();
+        let guard = mutex.lock_owned().await;
+        let entry = pending.entry.take().expect("entry present");
         KeyedLockGuard {
             locks: self,
             key,
-            mutex,
+            entry,
             guard: Some(guard),
         }
     }
@@ -48,13 +80,33 @@ where
     }
 }
 
+struct PendingWait<'a, K>
+where
+    K: Clone + Eq + Hash,
+{
+    locks: &'a KeyedLocks<K>,
+    key: K,
+    entry: Option<Arc<LockEntry>>,
+}
+
+impl<K> Drop for PendingWait<'_, K>
+where
+    K: Clone + Eq + Hash,
+{
+    fn drop(&mut self) {
+        if let Some(entry) = self.entry.take() {
+            self.locks.release_entry(&self.key, &entry);
+        }
+    }
+}
+
 pub struct KeyedLockGuard<'a, K>
 where
     K: Clone + Eq + Hash,
 {
     locks: &'a KeyedLocks<K>,
     key: K,
-    mutex: Arc<AsyncMutex<()>>,
+    entry: Arc<LockEntry>,
     guard: Option<OwnedMutexGuard<()>>,
 }
 
@@ -63,18 +115,10 @@ where
     K: Clone + Eq + Hash,
 {
     fn drop(&mut self) {
-        // Release the async mutex first, then drop any map entry that has no
-        // other waiters/holders. Check under the map lock so a concurrent
-        // lock() cannot clone the entry between the count check and removal.
+        // Release the async mutex first, then drop the map entry when no
+        // other holder/waiters remain.
         self.guard.take();
-        let mut map = self.locks.map.lock().unwrap_or_else(|e| e.into_inner());
-        if Arc::strong_count(&self.mutex) == 2
-            && map
-                .get(&self.key)
-                .is_some_and(|existing| Arc::ptr_eq(existing, &self.mutex))
-        {
-            map.remove(&self.key);
-        }
+        self.locks.release_entry(&self.key, &self.entry);
     }
 }
 

@@ -126,11 +126,11 @@ fn is_valid_osz(path: &Path) -> bool {
     validate_osz_file(path).is_ok()
 }
 
-/// Build the chart download filename from osu! metadata while removing
-/// path separators and other characters that clients cannot use in filenames.
-fn chart_filename(version: &str, stars: f32) -> String {
-    let raw = format!("{} R.{}.osu", version, stars);
-    raw.chars()
+/// Remove path separators, control characters and other characters that
+/// Android clients cannot use in a saved filename.
+fn sanitize_filename(value: &str) -> String {
+    value
+        .chars()
         .map(|c| {
             if c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
                 '_'
@@ -139,6 +139,54 @@ fn chart_filename(version: &str, stars: f32) -> String {
             }
         })
         .collect()
+}
+
+/// Build the chart download filename from osu! metadata.
+fn chart_filename(version: &str, stars: f32) -> String {
+    sanitize_filename(&format!("{} R.{}.osu", version, stars))
+}
+
+struct ChartAssets {
+    content: Vec<u8>,
+    audio_original: Option<String>,
+    bg_original: Option<String>,
+    audio_name: Option<String>,
+    bg_name: Option<String>,
+}
+
+/// Sanitize audio/background filenames and, when changed, rewrite the .osu
+/// references so the served chart and DownloadItem names stay consistent.
+fn resolve_chart_assets(osu_content: &[u8]) -> ChartAssets {
+    let osu_str = String::from_utf8_lossy(osu_content);
+    let (audio_original, bg_original) = osu_parser::parse_audio_and_background(&osu_str);
+    let audio_name = audio_original.as_deref().map(sanitize_filename);
+    let bg_name = bg_original.as_deref().map(sanitize_filename);
+    let audio_changed = matches!(
+        (&audio_original, &audio_name),
+        (Some(original), Some(name)) if original != name
+    );
+    let bg_changed = matches!(
+        (&bg_original, &bg_name),
+        (Some(original), Some(name)) if original != name
+    );
+    let content = if audio_changed || bg_changed {
+        let audio_replacement = if audio_changed {
+            audio_name.as_deref()
+        } else {
+            None
+        };
+        let bg_replacement = if bg_changed { bg_name.as_deref() } else { None };
+        osu_parser::rewrite_asset_names(&osu_str, audio_replacement, bg_replacement).into_bytes()
+    } else {
+        osu_content.to_vec()
+    };
+    ChartAssets {
+        content,
+        audio_original,
+        bg_original,
+        audio_name,
+        bg_name,
+    }
 }
 
 pub(super) fn build_download_items(
@@ -154,18 +202,26 @@ pub(super) fn build_download_items(
     let mut archive = ZipArchive::new(file)?;
 
     let osu_content = find_osu_chart(&mut archive, beatmap, mode)?;
-    let osu_str = String::from_utf8_lossy(&osu_content);
+    let assets = resolve_chart_assets(&osu_content);
+    let audio_original = assets
+        .audio_original
+        .ok_or_else(|| anyhow::anyhow!("Audio filename not found"))?;
+    let audio_name = assets
+        .audio_name
+        .ok_or_else(|| anyhow::anyhow!("Audio filename not found"))?;
+    let bg_original = assets
+        .bg_original
+        .ok_or_else(|| anyhow::anyhow!("Background filename not found"))?;
+    let bg_name = assets
+        .bg_name
+        .ok_or_else(|| anyhow::anyhow!("Background filename not found"))?;
 
-    let (audio_name, bg_name) = osu_parser::parse_audio_and_background(&osu_str);
-    let audio_name = audio_name.ok_or_else(|| anyhow::anyhow!("Audio filename not found"))?;
-    let bg_name = bg_name.ok_or_else(|| anyhow::anyhow!("Background filename not found"))?;
-
-    let audio_hash = md5_of_zip_entry(osz_path, &audio_name)?;
-    let bg_hash = md5_of_zip_entry(osz_path, &bg_name)?;
+    let audio_hash = md5_of_zip_entry(osz_path, &audio_original)?;
+    let bg_hash = md5_of_zip_entry(osz_path, &bg_original)?;
 
     let auth = auth_suffix(uid, key, api);
 
-    let chart_hash = format!("{:x}", Md5::digest(&osu_content));
+    let chart_hash = format!("{:x}", Md5::digest(&assets.content));
 
     Ok(vec![
         DownloadItem {
@@ -326,8 +382,9 @@ impl ResourceType {
 }
 
 struct PreparedResource {
-    archive: ZipArchive<fs::File>,
-    entry_index: usize,
+    archive: Option<ZipArchive<fs::File>>,
+    entry_index: Option<usize>,
+    bytes: Option<Vec<u8>>,
     filename: String,
 }
 
@@ -359,6 +416,7 @@ pub(super) async fn do_send_resource(
     let PreparedResource {
         archive,
         entry_index,
+        bytes,
         filename,
     } = tokio::task::spawn_blocking(move || {
         prepare_resource(&osz_path_owned, &beatmap_owned, &chart_match, kind)
@@ -369,8 +427,13 @@ pub(super) async fn do_send_resource(
     let (tx, rx) = mpsc::channel(8);
     tokio::task::spawn_blocking(move || {
         let _lease = lease;
+        if let Some(bytes) = bytes {
+            let _ = tx.blocking_send(Ok(Bytes::from(bytes)));
+            return;
+        }
         let result = (|| -> io::Result<()> {
-            let mut archive = archive;
+            let mut archive = archive.ok_or_else(|| io::Error::other("missing archive"))?;
+            let entry_index = entry_index.ok_or_else(|| io::Error::other("missing entry index"))?;
             let mut entry = archive.by_index(entry_index).map_err(zip_io_error)?;
             let mut buf = vec![0u8; 64 * 1024];
             loop {
@@ -405,45 +468,58 @@ fn prepare_resource(
     let mut archive =
         ZipArchive::new(file).map_err(|e| (500, format!("Cannot read zip: {:?}", e)))?;
 
-    let (chart_index, osu_content) = find_osu_chart_entry(&mut archive, beatmap_entry, mode)
+    let (_, osu_content) = find_osu_chart_entry(&mut archive, beatmap_entry, mode)
         .map_err(|e| (404, format!("Chart file not found: {:?}", e)))?;
+    let assets = resolve_chart_assets(&osu_content);
 
-    let (entry_index, filename) = match kind {
-        ResourceType::Chart => (
-            chart_index,
-            chart_filename(&beatmap_entry.version, beatmap_entry.stars),
-        ),
+    match kind {
+        ResourceType::Chart => Ok(PreparedResource {
+            archive: None,
+            entry_index: None,
+            bytes: Some(assets.content),
+            filename: chart_filename(&beatmap_entry.version, beatmap_entry.stars),
+        }),
         ResourceType::Audio => {
-            let osu_str = String::from_utf8_lossy(&osu_content);
-            let audio_name = osu_parser::parse_audio_filename(&osu_str)
+            let original = assets
+                .audio_original
+                .ok_or_else(|| (404, "Audio filename not found".to_string()))?;
+            let name = assets
+                .audio_name
                 .ok_or_else(|| (404, "Audio filename not found".to_string()))?;
             let index = find_unique_entry(
                 &mut archive,
-                &audio_name,
+                &original,
                 "audio file not found",
                 "multiple audio file candidates",
             )?;
-            (index, audio_name)
+            Ok(PreparedResource {
+                archive: Some(archive),
+                entry_index: Some(index),
+                bytes: None,
+                filename: name,
+            })
         }
         ResourceType::Bg => {
-            let osu_str = String::from_utf8_lossy(&osu_content);
-            let bg_name = osu_parser::parse_background_filename(&osu_str)
+            let original = assets
+                .bg_original
+                .ok_or_else(|| (404, "Background filename not found".to_string()))?;
+            let name = assets
+                .bg_name
                 .ok_or_else(|| (404, "Background filename not found".to_string()))?;
             let index = find_unique_entry(
                 &mut archive,
-                &bg_name,
+                &original,
                 "bg file not found",
                 "multiple bg file candidates",
             )?;
-            (index, bg_name)
+            Ok(PreparedResource {
+                archive: Some(archive),
+                entry_index: Some(index),
+                bytes: None,
+                filename: name,
+            })
         }
-    };
-
-    Ok(PreparedResource {
-        archive,
-        entry_index,
-        filename,
-    })
+    }
 }
 
 fn find_unique_entry(
@@ -929,6 +1005,64 @@ mod tests {
         }
         validate_osz_file(&valid).unwrap();
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn download_items_sanitize_audio_bg_and_rewrite_chart() {
+        use std::io::Write;
+
+        let dir = std::env::temp_dir().join(format!(
+            "malody-asset-test-{}-{}",
+            std::process::id(),
+            TMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let osz_path = dir.join("1.osz");
+        let osu_content = "osu file format v14\n[General]\nAudioFilename: audio/evil.mp3\n[Events]\n0,0,\"bg/evil.jpg\",0,0\n[Metadata]\nBeatmapID:123\n";
+        {
+            let mut zip = zip::ZipWriter::new(fs::File::create(&osz_path).unwrap());
+            let opts = zip::write::SimpleFileOptions::default();
+            zip.start_file("chart.osu", opts).unwrap();
+            zip.write_all(osu_content.as_bytes()).unwrap();
+            zip.start_file("audio/evil.mp3", opts).unwrap();
+            zip.write_all(b"audio").unwrap();
+            zip.start_file("bg/evil.jpg", opts).unwrap();
+            zip.write_all(b"bg").unwrap();
+            zip.finish().unwrap();
+        }
+        let beatmap = BeatmapCacheEntry {
+            map_id: 123,
+            mapset_id: 1,
+            checksum: "ignored".into(),
+            version: "4K Normal".into(),
+            stars: 2.5,
+            seconds_total: 60,
+            creator_id: 1,
+        };
+        let items = build_download_items(
+            &osz_path,
+            &beatmap,
+            "http://localhost:8081/api/store",
+            None,
+            None,
+            None,
+            &ChartMatch::BeatmapId,
+        )
+        .unwrap();
+        assert_eq!(items[1].name, "audio_evil.mp3");
+        assert_eq!(items[2].name, "bg_evil.jpg");
+        let rewritten = osu_parser::rewrite_asset_names(
+            osu_content,
+            Some("audio_evil.mp3"),
+            Some("bg_evil.jpg"),
+        );
+        assert_eq!(
+            items[0].hash,
+            format!("{:x}", Md5::digest(rewritten.as_bytes()))
+        );
+        assert!(rewritten.contains("AudioFilename: audio_evil.mp3"));
+        assert!(rewritten.contains("0,0,\"bg_evil.jpg\",0,0"));
         let _ = fs::remove_dir_all(&dir);
     }
 }

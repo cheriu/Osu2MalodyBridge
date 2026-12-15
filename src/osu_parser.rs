@@ -82,6 +82,64 @@ pub fn parse_audio_and_background(osu_content: &str) -> (Option<String>, Option<
     (audio, background)
 }
 
+/// Rewrite the AudioFilename and/or first background event filename in .osu
+/// content while preserving original line endings.
+pub fn rewrite_asset_names(
+    osu_content: &str,
+    audio: Option<&str>,
+    background: Option<&str>,
+) -> String {
+    let mut out = String::with_capacity(osu_content.len() + 32);
+    let mut section = String::new();
+
+    for line in osu_content.split_inclusive('\n') {
+        let (body, ending) = if let Some(body) = line.strip_suffix("\r\n") {
+            (body, "\r\n")
+        } else if let Some(body) = line.strip_suffix('\n') {
+            (body, "\n")
+        } else {
+            (line, "")
+        };
+        let trimmed = body.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            section = trimmed[1..trimmed.len() - 1].to_string();
+            out.push_str(body);
+            out.push_str(ending);
+            continue;
+        }
+        if section == "General" {
+            if let Some(audio_name) = audio {
+                if let Some((key, _)) = trimmed.split_once(':') {
+                    if key.trim() == "AudioFilename" {
+                        out.push_str("AudioFilename: ");
+                        out.push_str(audio_name);
+                        out.push_str(ending);
+                        continue;
+                    }
+                }
+            }
+        } else if section == "Events" {
+            if let Some(bg_name) = background {
+                let parts: Vec<&str> = trimmed.split(',').map(str::trim).collect();
+                if parts.len() >= 3 && parts[0] == "0" && parts[1] == "0" {
+                    out.push_str("0,0,\"");
+                    out.push_str(bg_name);
+                    out.push('"');
+                    if parts.len() > 3 {
+                        out.push(',');
+                        out.push_str(&parts[3..].join(","));
+                    }
+                    out.push_str(ending);
+                    continue;
+                }
+            }
+        }
+        out.push_str(body);
+        out.push_str(ending);
+    }
+    out
+}
+
 /// Parse a .osu file to extract the beatmap ID from the [Metadata] section.
 /// Returns `None` when the ID is absent or not a positive number (old files
 /// often carry `BeatmapID: 0`).

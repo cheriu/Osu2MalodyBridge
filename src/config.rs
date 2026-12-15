@@ -2,6 +2,7 @@ use std::net::{IpAddr, SocketAddr};
 
 use anyhow::{Context, Result};
 use serde::Deserialize;
+use tracing::warn;
 
 #[derive(Deserialize, Clone, Debug)]
 pub struct Config {
@@ -119,6 +120,19 @@ fn default_api_version() -> i32 {
 
 fn default_tmp_dir() -> String {
     "./Osu2Malody".to_string()
+}
+
+/// Best-effort check used only to emit a warning; the operator owns the
+/// configured public origin and the server still starts with unusual values.
+fn looks_like_http_origin(value: &str) -> bool {
+    let Some(rest) = value
+        .strip_prefix("https://")
+        .or_else(|| value.strip_prefix("http://"))
+    else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    !authority.is_empty() && !authority.chars().any(|c| c.is_whitespace())
 }
 
 /// Parse a human-readable size into bytes: `1073741824`, `512M`, `1G`, `2TiB`.
@@ -277,16 +291,12 @@ impl Config {
         self.server.listen_socket_addr()?;
         let base = self.server.public_base_url.trim();
         if base.is_empty() {
-            anyhow::bail!(
-                "server.public_base_url is required — set it to a URL reachable by clients, e.g. http://192.168.1.100:8081 or https://malody.example.com"
+            warn!(
+                "server.public_base_url is empty; generated download URLs will be invalid — set it to a URL reachable by clients, e.g. http://192.168.1.100:8081 or https://malody.example.com"
             );
-        }
-        let rest = base
-            .strip_prefix("https://")
-            .or_else(|| base.strip_prefix("http://"));
-        if rest.is_none_or(str::is_empty) {
-            anyhow::bail!(
-                "server.public_base_url must be an http:// or https:// URL, got {:?}",
+        } else if !looks_like_http_origin(base) {
+            warn!(
+                "server.public_base_url {:?} looks invalid; generated download URLs may not be reachable by clients",
                 base
             );
         }
@@ -324,12 +334,13 @@ malody:
     }
 
     #[test]
-    fn public_base_url_is_required_and_validated() {
-        let config = config_with_server("");
-        assert!(config.validate().is_err());
-
-        let config = config_with_server("ftp://example.com");
-        assert!(config.validate().is_err());
+    fn public_base_url_problems_only_warn() {
+        for value in ["", "ftp://example.com", "http:///foo"] {
+            let config = config_with_server(value);
+            config
+                .validate()
+                .expect("server still starts with unusual URL");
+        }
 
         let config = config_with_server("https://malody.example.com");
         config.validate().unwrap();

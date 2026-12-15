@@ -234,7 +234,7 @@ pub(super) fn search_result_to_paged_songs(
 ) -> PagedResponse<Song> {
     if result.total == 0 {
         return PagedResponse {
-            code: 1,
+            code: 0,
             has_more: false,
             next: 0,
             data: vec![],

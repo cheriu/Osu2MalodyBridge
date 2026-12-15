@@ -124,12 +124,7 @@ pub async fn send_chart_resource(
 
     match services::send_resource(&state, cid, &params.resource_type).await {
         Ok((rx, filename)) => {
-            let content_type = match params.resource_type.as_str() {
-                "chart" => "text/plain",
-                "audio" => "audio/mpeg",
-                "bg" => "image/jpeg",
-                _ => "application/octet-stream",
-            };
+            let content_type = content_type_for(&params.resource_type, &filename);
             let body = Body::from_stream(ChannelStream { rx });
             (
                 StatusCode::OK,
@@ -212,9 +207,49 @@ fn check_list_auth(state: &AppState, params: &ListQueryParams) -> Result<(), i32
     check_auth(state, params.uid(), params.key(), params.api())
 }
 
+fn content_type_for(resource_type: &str, filename: &str) -> &'static str {
+    let ext = filename
+        .rsplit_once('.')
+        .map(|(_, ext)| ext.to_ascii_lowercase());
+    match resource_type {
+        "chart" => "text/plain; charset=utf-8",
+        "audio" => match ext.as_deref() {
+            Some("ogg" | "oga") => "audio/ogg",
+            Some("wav") => "audio/wav",
+            Some("flac") => "audio/flac",
+            Some("m4a") => "audio/mp4",
+            _ => "audio/mpeg",
+        },
+        "bg" => match ext.as_deref() {
+            Some("png") => "image/png",
+            Some("gif") => "image/gif",
+            Some("bmp") => "image/bmp",
+            Some("webp") => "image/webp",
+            _ => "image/jpeg",
+        },
+        _ => "application/octet-stream",
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::content_disposition;
+    use super::{content_disposition, content_type_for};
+
+    #[test]
+    fn content_type_uses_resource_filename_extension() {
+        assert_eq!(content_type_for("audio", "audio.mp3"), "audio/mpeg");
+        assert_eq!(content_type_for("audio", "audio.OGG"), "audio/ogg");
+        assert_eq!(content_type_for("bg", "bg.jpg"), "image/jpeg");
+        assert_eq!(content_type_for("bg", "bg.png"), "image/png");
+        assert_eq!(
+            content_type_for("chart", "4K Normal R.2.5.osu"),
+            "text/plain; charset=utf-8"
+        );
+        assert_eq!(
+            content_type_for("other", "x.bin"),
+            "application/octet-stream"
+        );
+    }
 
     #[test]
     fn content_disposition_escapes_header_dangerous_chars() {

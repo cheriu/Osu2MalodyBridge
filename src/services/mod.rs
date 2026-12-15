@@ -116,8 +116,8 @@ impl AppState {
                 }
             }
             None => {
-                // Public key failed to parse — treat any key as valid (graceful fallback)
-                warn!("Client auth: Malody RSA public key not available, skipping signature check");
+                error!("Client auth: Malody RSA public key unavailable; rejecting request");
+                return -1;
             }
         }
         0
@@ -324,4 +324,14 @@ pub async fn send_resource(
     resource_type: &str,
 ) -> Result<(Vec<u8>, String), (u16, String)> {
     download::do_send_resource(state, cid, resource_type).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hardcoded_malody_pubkey_parses() {
+        assert!(parse_malody_pubkey().is_some());
+    }
 }

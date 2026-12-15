@@ -181,11 +181,12 @@ malody:
 }
 
 #[tokio::test]
-async fn client_auth_passes_and_mode_filter_applies() {
+async fn client_auth_fails_closed_without_pubkey() {
     let config = {
         let yaml = r#"
 server:
   port: 0
+  public_base_url: "http://localhost:8081"
 malody:
   server:
     api: 202310
@@ -200,11 +201,11 @@ malody:
         serde_yaml::from_str::<Config>(yaml).unwrap()
     };
 
+    // Test state has no parsed public key; verification must reject requests
+    // instead of silently accepting any key.
     let state = Arc::new(test_utils::dummy_state_with_config(config));
     let app = test_app(state);
 
-    // mode=4 (Pad) is a valid Malody mode with no osu! equivalent.
-    // Auth should pass, then mode logic returns empty success.
     let response = app
         .oneshot(
             Request::builder()
@@ -218,7 +219,7 @@ malody:
     assert_eq!(response.status(), StatusCode::OK);
     let body = axum::body::to_bytes(response.into_body(), 1024).await.unwrap();
     let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
-    assert_eq!(json["code"], 0); // auth passed, mode has no osu! results
+    assert_eq!(json["code"], -1);
 }
 
 // ---------------------------------------------------------------------------

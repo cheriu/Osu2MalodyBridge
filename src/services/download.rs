@@ -44,16 +44,24 @@ pub(super) async fn do_download_with_entry(
     ensure_osz_downloaded(state, mapset_id, &osz_path).await?;
 
     let base_url = api_base_url(&state.config.server);
+    let osz_path_owned = osz_path.clone();
+    let beatmap_owned = beatmap_entry.clone();
+    let key_owned = key.map(str::to_owned);
+    let chart_match = state.config.malody.server.chart_match.clone();
 
-    build_download_items(
-        &osz_path,
-        beatmap_entry,
-        &base_url,
-        uid,
-        key,
-        api,
-        &state.config.malody.server.chart_match,
-    )
+    tokio::task::spawn_blocking(move || {
+        build_download_items(
+            &osz_path_owned,
+            &beatmap_owned,
+            &base_url,
+            uid,
+            key_owned.as_deref(),
+            api,
+            &chart_match,
+        )
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("Build download items task failed: {e}"))?
 }
 
 /// Ensure the cached `.osz` exists and is not a stale JSON error file.

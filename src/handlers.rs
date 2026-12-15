@@ -3,15 +3,40 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use axum::body::{Body, Bytes};
-use axum::extract::{Path, Query, State};
+use axum::extract::{FromRequestParts, Path, Query, State};
+use axum::http::request::Parts;
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use futures_core::Stream;
 use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
+use serde::de::DeserializeOwned;
 
 use crate::models::*;
 use crate::services::{self, AppState};
+
+pub struct ApiQuery<T>(T);
+
+impl<T, S> FromRequestParts<S> for ApiQuery<T>
+where
+    T: DeserializeOwned + Send,
+    S: Send + Sync,
+{
+    type Rejection = (StatusCode, Json<serde_json::Value>);
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        match Query::<T>::from_request_parts(parts, state).await {
+            Ok(Query(value)) => Ok(Self(value)),
+            Err(err) => Err((
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "code": -1,
+                    "error": err.body_text(),
+                })),
+            )),
+        }
+    }
+}
 
 pub async fn server_info(State(state): State<Arc<AppState>>) -> Json<ServerInfoResponse> {
     Json(services::server_info(&state))
@@ -19,7 +44,7 @@ pub async fn server_info(State(state): State<Arc<AppState>>) -> Json<ServerInfoR
 
 pub async fn song_list(
     State(state): State<Arc<AppState>>,
-    Query(params): Query<ListQueryParams>,
+    ApiQuery(params): ApiQuery<ListQueryParams>,
 ) -> Json<PagedResponse<Song>> {
     if let Err(code) = check_list_auth(&state, &params) {
         return Json(PagedResponse {
@@ -34,7 +59,7 @@ pub async fn song_list(
 
 pub async fn song_promote(
     State(state): State<Arc<AppState>>,
-    Query(params): Query<PromoteQueryParams>,
+    ApiQuery(params): ApiQuery<PromoteQueryParams>,
 ) -> Json<PagedResponse<Song>> {
     if let Err(code) = check_auth(&state, params.uid(), params.key(), params.api()) {
         return Json(PagedResponse {
@@ -49,7 +74,7 @@ pub async fn song_promote(
 
 pub async fn song_friend(
     State(state): State<Arc<AppState>>,
-    Query(params): Query<FriendQueryParams>,
+    ApiQuery(params): ApiQuery<FriendQueryParams>,
 ) -> Json<PagedResponse<Song>> {
     if let Err(code) = check_auth(&state, params.uid(), params.key(), params.api()) {
         return Json(PagedResponse {
@@ -64,7 +89,7 @@ pub async fn song_friend(
 
 pub async fn charts_list(
     State(state): State<Arc<AppState>>,
-    Query(params): Query<ChartsQueryParams>,
+    ApiQuery(params): ApiQuery<ChartsQueryParams>,
 ) -> Json<PagedResponse<Chart>> {
     if let Err(code) = check_auth(&state, params.uid(), params.key(), params.api()) {
         return Json(PagedResponse {
@@ -79,7 +104,7 @@ pub async fn charts_list(
 
 pub async fn download_chart(
     State(state): State<Arc<AppState>>,
-    Query(params): Query<DownloadQueryParams>,
+    ApiQuery(params): ApiQuery<DownloadQueryParams>,
 ) -> Json<DownloadResponse> {
     if let Err(code) = check_auth(&state, params.uid(), params.key(), params.api()) {
         return Json(DownloadResponse {
@@ -97,7 +122,7 @@ pub async fn download_chart(
 
 pub async fn song_query(
     State(state): State<Arc<AppState>>,
-    Query(params): Query<SongQueryParams>,
+    ApiQuery(params): ApiQuery<SongQueryParams>,
 ) -> Json<PagedResponse<Song>> {
     if let Err(code) = check_auth(&state, params.uid(), params.key(), params.api()) {
         return Json(PagedResponse {
@@ -113,7 +138,7 @@ pub async fn song_query(
 pub async fn send_chart_resource(
     State(state): State<Arc<AppState>>,
     Path(cid): Path<i32>,
-    Query(params): Query<ResourceQueryParams>,
+    ApiQuery(params): ApiQuery<ResourceQueryParams>,
 ) -> Response {
     // When `verify_client_auth` is enabled, enforce the same uid/key/api
     // signature on file fetches. The download endpoint forwards its auth

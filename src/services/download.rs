@@ -449,6 +449,16 @@ fn zip_io_error(error: zip::result::ZipError) -> io::Error {
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+struct TempFileGuard<'a> {
+    path: &'a Path,
+}
+
+impl Drop for TempFileGuard<'_> {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(self.path);
+    }
+}
+
 pub(super) async fn download_osz(
     state: &AppState,
     mapset_id: u32,
@@ -480,6 +490,7 @@ pub(super) async fn download_osz(
         std::process::id(),
         TMP_COUNTER.fetch_add(1, Ordering::Relaxed)
     ));
+    let _tmp_guard = TempFileGuard { path: &tmp_path };
 
     let result = stream_download_to_file(&mut response, &tmp_path, mapset_id).await;
     match result {

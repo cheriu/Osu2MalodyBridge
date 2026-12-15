@@ -77,6 +77,35 @@ pub(super) fn touch_osz(path: &Path) {
     let _ = file.set_modified(SystemTime::now());
 }
 
+/// Remove temporary `.part` files left behind by a prior process that was
+/// interrupted mid-download. Called once at startup before requests begin.
+pub(super) fn cleanup_stale_parts(tmp_dir: &str) {
+    let entries = match fs::read_dir(tmp_dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+        Err(e) => {
+            warn!(
+                "Failed to scan tmp dir '{}' for stale .part files: {:?}",
+                tmp_dir, e
+            );
+            return;
+        }
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("part"))
+        {
+            continue;
+        }
+        match fs::remove_file(&path) {
+            Ok(()) => info!("Capacity: removed stale partial file {}", path.display()),
+            Err(e) => warn!("Capacity: failed to delete {}: {:?}", path.display(), e),
+        }
+    }
+}
+
 struct OszFile {
     path: std::path::PathBuf,
     size: u64,
@@ -219,6 +248,27 @@ malody:
         assert!(!dir.join("1.osz").exists());
         assert!(keep.exists(), "non-.osz files must not be deleted");
         assert!(part.exists(), ".osz.part files must not be deleted");
+
+        clean_dir(&dir);
+    }
+
+    #[test]
+    fn startup_cleanup_removes_stale_part_files() {
+        let dir = test_dir("cleanup_parts");
+        clean_dir(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let osz = write_fake_osz(&dir, "1.osz", 100, 1000);
+        let part = dir.join("2.123.45.part");
+        let keep = dir.join("notes.txt");
+        fs::write(&part, vec![0u8; 100]).unwrap();
+        fs::write(&keep, vec![0u8; 100]).unwrap();
+
+        cleanup_stale_parts(&dir.display().to_string());
+
+        assert!(osz.exists());
+        assert!(!part.exists());
+        assert!(keep.exists());
 
         clean_dir(&dir);
     }

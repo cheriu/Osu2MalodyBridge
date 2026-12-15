@@ -40,6 +40,7 @@ pub struct AppState {
 
 impl AppState {
     pub fn new(config: Config, osu: Osu) -> Self {
+        capacity::cleanup_stale_parts(&config.malody.server.tmp);
         let http_client = HttpClient::builder()
             .user_agent(concat!(
                 "osu2malody-store/",

@@ -44,7 +44,7 @@
    - **Linux**: `./osu2malody-store`
    - **Windows**: `osu2malody-store.exe`
 
-4. 在 Malody V 中，进入 **设置 → 谱面商店 → 自定义服务器**，填入 `http://localhost:8081`。
+4. 在 Malody V 中，进入 **设置 → 谱面商店 → 自定义服务器**，填入服务的 `public_base_url`（同设备运行可用 `http://localhost:8081`，Android 跨设备访问需用 `http://<局域网IP>:8081`）。
 
 5. 开始游玩！
 
@@ -56,8 +56,7 @@
 server:
   listen_addr: "::"                 # 监听地址 ("::"、"0.0.0.0" 或 "127.0.0.1")
   port: 8081                        # 监听端口
-  host: localhost                   # 未配置 public_base_url 时的公开下载域名
-  # public_base_url: https://malody.example.com  # 公开访问地址；设置后不再由 host/port/scheme 推断
+  public_base_url: "http://localhost:8081"  # 必需：客户端可访问的公开地址
   # tls_cert: /path/to/cert.pem     # HTTPS 证书
   # tls_key: /path/to/key.pem       # HTTPS 密钥
 
@@ -82,7 +81,7 @@ malody:
 
 ### 反向代理
 
-放在 Nginx 等反向代理后面时，将 `listen_addr` 设为本地监听地址，并将 `public_base_url` 设为外部可访问地址。下载 URL 会直接使用 `public_base_url`，不再根据端口和 TLS 配置推断：
+`public_base_url` 为必填项，决定客户端访问商店和下载文件使用的公开地址。放在 Nginx 等反向代理后面时，将 `listen_addr` 设为本地监听地址，并将 `public_base_url` 设为外部可访问地址：
 
 ```yaml
 server:
@@ -90,8 +89,6 @@ server:
   port: 8081
   public_base_url: "https://o2m.example.com"
 ```
-
-未配置 `public_base_url` 时保持原有行为，使用 `host`、`port` 和 `tls_cert` 推断。
 
 ### 客户端验证
 

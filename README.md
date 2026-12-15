@@ -45,7 +45,7 @@ This project is inspired by [flben233/OsuToMalodyServer](https://github.com/flbe
    - **Windows**: `osu2malody-store.exe`
    - **Termux**: `./osu2malody-store`
 
-4. In Malody V, go to **Settings → Store → Custom Server**, enter `http://localhost:8081`.
+4. In Malody V, go to **Settings → Store → Custom Server**, enter the server's `public_base_url` (for example `http://localhost:8081` on the same device, or `http://<LAN-IP>:8081` from an Android device).
 
 5. Enjoy!
 
@@ -57,8 +57,7 @@ All settings in `application.yml`, overridable via environment variables.
 server:
   listen_addr: "::"                 # bind address ("::", "0.0.0.0", "127.0.0.1")
   port: 8081                        # listen port
-  host: localhost                   # fallback public hostname for download URLs
-  # public_base_url: https://malody.example.com  # public origin; overrides host/port/scheme inference
+  public_base_url: "http://localhost:8081"  # required: public origin reachable by clients
   # tls_cert: /path/to/cert.pem     # TLS certificate
   # tls_key: /path/to/key.pem       # TLS private key
 
@@ -83,7 +82,7 @@ Set both `tls_cert` and `tls_key` to enable HTTPS.
 
 ### Reverse Proxy
 
-When running behind Nginx (or another proxy), set `listen_addr` to the local bind address and `public_base_url` to the externally reachable origin. Download URLs use `public_base_url` directly instead of inferring scheme/host/port:
+`public_base_url` is required and defines the origin clients use for both store requests and file downloads. When running behind Nginx (or another proxy), set `listen_addr` to the local bind address and `public_base_url` to the externally reachable origin:
 
 ```yaml
 server:
@@ -91,8 +90,6 @@ server:
   port: 8081
   public_base_url: "https://o2m.example.com"
 ```
-
-When `public_base_url` is unset, URLs fall back to the previous behavior using `host`, `port`, and `tls_cert`.
 
 ### Client Auth
 

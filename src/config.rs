@@ -17,16 +17,10 @@ pub struct ServerConfig {
     pub listen_addr: String,
     #[serde(default = "default_port")]
     pub port: u16,
-    /// Public hostname for download URLs when `public_base_url` is not set.
-    /// Required unless `public_base_url` is configured.
-    /// Examples: `malody.example.com`, `192.168.1.100`,`::1`
-    #[serde(default)]
-    pub host: String,
     /// Full public origin (scheme + host + optional port) used to build client
-    /// download URLs, e.g. `https://o2m.example.com` behind a reverse proxy.
-    /// When set, scheme/port/host inference is skipped.
-    #[serde(default)]
-    pub public_base_url: Option<String>,
+    /// download URLs, e.g. `https://o2m.example.com` behind a reverse proxy or
+    /// `http://192.168.1.100:8081` on a LAN. Must be reachable from clients.
+    pub public_base_url: String,
     /// Path to TLS certificate (PEM). Enables HTTPS when both cert and key are set.
     #[serde(default)]
     pub tls_cert: Option<String>,
@@ -223,17 +217,17 @@ impl Config {
             config.server.listen_addr = listen_addr;
         }
         if let Ok(port) = std::env::var("SERVER_PORT") {
-            config.server.port = port
-                .parse()
-                .context("SERVER_PORT must be a valid u16")?;
+            config.server.port = port.parse().context("SERVER_PORT must be a valid u16")?;
         }
         if let Ok(public_base_url) = std::env::var("SERVER_PUBLIC_BASE_URL") {
-            config.server.public_base_url = Some(public_base_url);
+            config.server.public_base_url = public_base_url;
         }
         if let Ok(client_id) = std::env::var("OSU_CLIENT_ID") {
-            config.malody.osu.client_id = Some(client_id
-                .parse()
-                .context("OSU_CLIENT_ID must be a valid u64")?);
+            config.malody.osu.client_id = Some(
+                client_id
+                    .parse()
+                    .context("OSU_CLIENT_ID must be a valid u64")?,
+            );
         }
         if let Ok(client_secret) = std::env::var("OSU_CLIENT_SECRET") {
             config.malody.osu.client_secret = Some(client_secret);
@@ -264,7 +258,14 @@ impl Config {
                 std::env::var("CONFIG_PATH").unwrap_or_else(|_| "application.yml".to_string())
             );
         }
-        if self.malody.osu.client_secret.as_deref().unwrap_or("").is_empty() {
+        if self
+            .malody
+            .osu
+            .client_secret
+            .as_deref()
+            .unwrap_or("")
+            .is_empty()
+        {
             anyhow::bail!(
                 "osu! client secret is not set. Set malody.osu.clientSecret in {} or OSU_CLIENT_SECRET env var.",
                 std::env::var("CONFIG_PATH").unwrap_or_else(|_| "application.yml".to_string())
@@ -274,25 +275,19 @@ impl Config {
             anyhow::bail!("Server port must not be 0");
         }
         self.server.listen_socket_addr()?;
-        let public_base_url = self
-            .server
-            .public_base_url
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        if let Some(base) = public_base_url {
-            let rest = base
-                .strip_prefix("https://")
-                .or_else(|| base.strip_prefix("http://"));
-            if rest.map_or(true, str::is_empty) {
-                anyhow::bail!(
-                    "server.public_base_url must be an http:// or https:// URL, got {:?}",
-                    base
-                );
-            }
-        } else if self.server.host.is_empty() {
+        let base = self.server.public_base_url.trim();
+        if base.is_empty() {
             anyhow::bail!(
-                "server.host is required when server.public_base_url is not set — set it to your server's public IP or domain"
+                "server.public_base_url is required — set it to a URL reachable by clients, e.g. http://192.168.1.100:8081 or https://malody.example.com"
+            );
+        }
+        let rest = base
+            .strip_prefix("https://")
+            .or_else(|| base.strip_prefix("http://"));
+        if rest.is_none_or(str::is_empty) {
+            anyhow::bail!(
+                "server.public_base_url must be an http:// or https:// URL, got {:?}",
+                base
             );
         }
         match (&self.server.tls_cert, &self.server.tls_key) {
@@ -301,5 +296,55 @@ impl Config {
             _ => {}
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config_with_server(public_base_url: &str) -> Config {
+        let yaml = format!(
+            r#"
+server:
+  port: 8081
+  public_base_url: "{public_base_url}"
+malody:
+  server:
+    api: 202310
+    min: 202310
+    welcome: ""
+    tmp: "./Osu2Malody"
+  osu:
+    clientID: 12345
+    clientSecret: "secret"
+"#
+        );
+        serde_yaml::from_str(&yaml).unwrap()
+    }
+
+    #[test]
+    fn public_base_url_is_required_and_validated() {
+        let config = config_with_server("");
+        assert!(config.validate().is_err());
+
+        let config = config_with_server("ftp://example.com");
+        assert!(config.validate().is_err());
+
+        let config = config_with_server("https://malody.example.com");
+        config.validate().unwrap();
+    }
+
+    #[test]
+    fn missing_public_base_url_fails_deserialization() {
+        let yaml = r#"
+server:
+  port: 8081
+  host: localhost
+malody:
+  server: {}
+  osu: {}
+"#;
+        assert!(serde_yaml::from_str::<Config>(yaml).is_err());
     }
 }

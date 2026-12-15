@@ -1,6 +1,8 @@
 use moka::sync::Cache;
 use rosu_v2::model::beatmap::{BeatmapsetExtended, BeatmapsetSearchResult};
 use std::sync::{Arc, Mutex};
+
+use crate::keyed_lock::{KeyedLockGuard, KeyedLocks};
 use std::time::Duration;
 
 /// Caches beatmap metadata by beatmap ID to avoid repeated osu!api calls.
@@ -17,6 +19,12 @@ pub struct BeatmapCacheEntry {
     pub stars: f32,
     pub seconds_total: u32,
     pub creator_id: u32,
+}
+
+impl Default for BeatmapCache {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl BeatmapCache {
@@ -40,6 +48,12 @@ impl BeatmapCache {
 /// Caches full beatmapset metadata by mapset ID.
 pub struct BeatmapsetCache {
     cache: Cache<u32, BeatmapsetExtended>,
+}
+
+impl Default for BeatmapsetCache {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl BeatmapsetCache {
@@ -76,7 +90,9 @@ pub struct SearchChain {
 
 impl SearchChain {
     pub fn new(first_page: BeatmapsetSearchResult) -> Self {
-        Self { pages: vec![first_page] }
+        Self {
+            pages: vec![first_page],
+        }
     }
 
     pub fn last(&self) -> &BeatmapsetSearchResult {
@@ -98,7 +114,14 @@ impl SearchChain {
 
 /// Thread-safe search chain cache.
 pub struct SearchChainCache {
-    cache: Cache<u64, Arc<Mutex<SearchChain>>>,
+    cache: Cache<String, Arc<Mutex<SearchChain>>>,
+    key_locks: KeyedLocks<String>,
+}
+
+impl Default for SearchChainCache {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl SearchChainCache {
@@ -107,37 +130,50 @@ impl SearchChainCache {
             .max_capacity(2000)
             .time_to_live(Duration::from_secs(60 * 60))
             .build();
-        Self { cache }
+        Self {
+            cache,
+            key_locks: KeyedLocks::new(),
+        }
+    }
+
+    /// Acquire the per-search-key lock. Hold this across cache inspection and
+    /// osu! API fetches so concurrent requests for the same search cannot
+    /// duplicate pages in the chain.
+    pub async fn lock_key(&self, key: &str) -> KeyedLockGuard<'_, String> {
+        self.key_locks.lock(key.to_string()).await
     }
 
     /// Get a cached page by search key and page index.
-    pub fn get_page(&self, key: u64, page: usize) -> Option<BeatmapsetSearchResult> {
-        self.cache.get(&key)?.lock().ok()?.get(page).cloned()
+    pub fn get_page(&self, key: &str, page: usize) -> Option<BeatmapsetSearchResult> {
+        self.cache.get(key)?.lock().ok()?.get(page).cloned()
     }
 
     /// Put a new chain (first page) into the cache.
-    pub fn put_chain(&self, key: u64, chain: SearchChain) {
+    pub fn put_chain(&self, key: String, chain: SearchChain) {
         self.cache.insert(key, Arc::new(Mutex::new(chain)));
     }
 
-    /// Append a page to an existing chain. Returns the chain's last page cursor
-    /// so the caller can call get_next().
-    pub fn get_chain_last(&self, key: u64) -> Option<BeatmapsetSearchResult> {
-        let chain_arc = self.cache.get(&key)?;
+    /// Returns the chain's last page cursor so the caller can call get_next().
+    pub fn get_chain_last(&self, key: &str) -> Option<BeatmapsetSearchResult> {
+        let chain_arc = self.cache.get(key)?;
         let guard = chain_arc.lock().ok()?;
         Some(guard.last().clone())
     }
 
     /// Get the full chain (all pages) for a search key.
-    pub fn get_full_chain(&self, key: u64) -> Vec<BeatmapsetSearchResult> {
-        let Some(chain_arc) = self.cache.get(&key) else { return vec![] };
-        let Ok(guard) = chain_arc.lock() else { return vec![] };
+    pub fn get_full_chain(&self, key: &str) -> Vec<BeatmapsetSearchResult> {
+        let Some(chain_arc) = self.cache.get(key) else {
+            return vec![];
+        };
+        let Ok(guard) = chain_arc.lock() else {
+            return vec![];
+        };
         guard.pages.clone()
     }
 
     /// Add a page to the chain.
-    pub fn push_page(&self, key: u64, page: BeatmapsetSearchResult) {
-        if let Some(chain) = self.cache.get(&key) {
+    pub fn push_page(&self, key: &str, page: BeatmapsetSearchResult) {
+        if let Some(chain) = self.cache.get(key) {
             if let Ok(mut chain) = chain.lock() {
                 chain.push(page);
             }
@@ -146,44 +182,61 @@ impl SearchChainCache {
 }
 
 // ---------------------------------------------------------------------------
-// Cache key builders — hash search params (excluding `from`, `org`, `lvge`,
-// `lvle`, and `beta`)
+// Cache key builders
 // ---------------------------------------------------------------------------
 //
-// `org` and `beta` are intentionally NOT part of any key: they have no effect
-// on the osu! search (`org` only affects title rendering). `lvge`/`lvle` are
-// folded into the query string by `build_search_query` (as `star>`/`star<`),
-// so the keyed `query` already distinguishes different level bounds without
-// separate key terms. `from` is excluded because the chain is walked forward
-// to locate the right page.
-
-/// Tag prefix for the promote-search key. Distinct from [`FRIEND_KEY`] and
-/// from list keys so the three chains (separate `SearchChainCache` fields
-/// in `AppState`) can never collide.
-const PROMOTE_KEY: u64 = 0x_7072_6f6d_6f74_65; // ASCII "promote"
-
-/// Single fixed key for the friend-search chain. Every friend request is
-/// identical (`featured_artists=true`, no word, no mode filter), so they
-/// always share the same chain regardless of `org` or other params.
-const FRIEND_KEY: u64 = 0x_6672_6965_6e64; // ASCII "friend"
+// Keys are structured strings rather than hashes, so different searches can
+// never collide. `org`, `beta`, and `from` are excluded because they do not
+// change the osu! search result set (`org` only affects title rendering,
+// `from` is handled by walking the cached chain). `lvge`/`lvle` are folded
+// into `query` by `build_search_query`.
 
 /// Build a cache key from the effective search query (word plus the
-/// `star>`/`star<` filters derived from `lvge`/`lvle`) and mode. `from` is
-/// excluded because pagination walks the cached chain.
-pub fn list_search_key(query: &str, mode: crate::models::MalodyMode) -> u64 {
-    let mut h = 0u64;
-    for b in query.bytes() {
-        h = h.wrapping_mul(31).wrapping_add(b as u64);
+/// `star>`/`star<` filters derived from `lvge`/`lvle`) and mode.
+pub fn list_search_key(query: &str, mode: crate::models::MalodyMode) -> String {
+    format!("list:{}:{}", mode as i32, query)
+}
+
+pub fn promote_search_key(params: &crate::models::PromoteQueryParams) -> String {
+    format!("promote:{}", params.mode as i32)
+}
+
+pub fn friend_search_key(_params: &crate::models::FriendQueryParams) -> String {
+    "friend".to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::{FriendQueryParams, MalodyMode, PromoteQueryParams};
+
+    #[test]
+    fn list_keys_distinguish_mode_and_query() {
+        assert_ne!(
+            list_search_key("a", MalodyMode::Key),
+            list_search_key("a", MalodyMode::Taiko)
+        );
+        assert_ne!(
+            list_search_key("a:b", MalodyMode::Key),
+            list_search_key("a", MalodyMode::Key)
+        );
+        assert_eq!(
+            list_search_key("same", MalodyMode::Catch),
+            list_search_key("same", MalodyMode::Catch)
+        );
     }
-    h = h.wrapping_mul(31).wrapping_add(mode as i32 as u64);
-    h
-}
 
-pub fn promote_search_key(params: &crate::models::PromoteQueryParams) -> u64 {
-    let mode = params.mode as i32 as u64;
-    PROMOTE_KEY.wrapping_add(mode)
-}
-
-pub fn friend_search_key(_params: &crate::models::FriendQueryParams) -> u64 {
-    FRIEND_KEY
+    #[test]
+    fn promote_and_friend_keys_are_stable() {
+        let p = PromoteQueryParams {
+            mode: MalodyMode::Catch,
+            ..Default::default()
+        };
+        assert_eq!(promote_search_key(&p), "promote:3");
+        assert_ne!(
+            promote_search_key(&p),
+            promote_search_key(&PromoteQueryParams::default())
+        );
+        assert_eq!(friend_search_key(&FriendQueryParams::default()), "friend");
+    }
 }

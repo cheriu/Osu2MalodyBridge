@@ -2,21 +2,37 @@ use rosu_v2::prelude::*;
 use tracing::info;
 
 use super::AppState;
-use crate::cache::{list_search_key, promote_search_key, friend_search_key,SearchChain, SearchChainCache};
+use crate::cache::{
+    friend_search_key, list_search_key, promote_search_key, SearchChain, SearchChainCache,
+};
 use crate::models::*;
 
 /// Fetch the page containing `from` from the search chain cache,
 /// or fetch it from the osu! API and cache it.
-async fn get_or_fetch_page(
-    state: &AppState,
-    chain_cache: &SearchChainCache,
-    search_key: u64,
-    from: i32,
-    word: &str,
+struct PageFilters {
+    word: String,
     spotlights: bool,
     featured_artists: bool,
     mode: MalodyMode,
+}
+
+async fn get_or_fetch_page(
+    state: &AppState,
+    chain_cache: &SearchChainCache,
+    search_key: &str,
+    from: i32,
+    filters: PageFilters,
 ) -> anyhow::Result<BeatmapsetSearchResult> {
+    let PageFilters {
+        word,
+        spotlights,
+        featured_artists,
+        mode,
+    } = filters;
+    // Serialize cache inspection, walking, and API fetching for this search
+    // key so concurrent requests cannot fetch/push duplicate pages.
+    let _guard = chain_cache.lock_key(search_key).await;
+
     // Any means no mode filter — search all modes.
     let game_mode = match mode {
         MalodyMode::Any => None,
@@ -31,7 +47,13 @@ async fn get_or_fetch_page(
         for (idx, page) in chain.iter().enumerate() {
             let page_size = page.mapsets.len() as i32;
             if from >= offset && from < offset + page_size {
-                info!("Cache HIT: page {} for from={} (range {}..{})", idx, from, offset, offset + page_size);
+                info!(
+                    "Cache HIT: page {} for from={} (range {}..{})",
+                    idx,
+                    from,
+                    offset,
+                    offset + page_size
+                );
                 return Ok(page.clone());
             }
             offset += page_size;
@@ -57,10 +79,11 @@ async fn get_or_fetch_page(
     }
 
     // No chain — fresh search
-    info!("Fresh search for target from={} (mode={:?})", from, game_mode);
-    let mut search = state.osu_client()
-        .beatmapset_search()
-        .nsfw(false);
+    info!(
+        "Fresh search for target from={} (mode={:?})",
+        from, game_mode
+    );
+    let mut search = state.osu_client().beatmapset_search().nsfw(false);
     if let Some(m) = game_mode {
         search = search.mode(m);
     }
@@ -71,12 +94,12 @@ async fn get_or_fetch_page(
         search = search.featured_artists(true);
     }
     if !word.is_empty() {
-        search = search.query(word);
+        search = search.query(&word);
     }
     let mut result = search.await?;
 
     let chain = SearchChain::new(result.clone());
-    chain_cache.put_chain(search_key, chain);
+    chain_cache.put_chain(search_key.to_string(), chain);
 
     let mut offset = result.mapsets.len() as i32;
     while offset <= from && result.has_more() {
@@ -118,7 +141,19 @@ pub(super) async fn do_song_list(
     // Look up the chain for this search. The chain stores pages indexed
     // sequentially (0, 1, 2, ...). We need to find which page contains `from`.
     // Strategy: walk the chain from page 0, tracking cumulative offsets.
-    let result = get_or_fetch_page(state, &state.list_chain, search_key, from, &query, false, false, mode).await?;
+    let result = get_or_fetch_page(
+        state,
+        &state.list_chain,
+        &search_key,
+        from,
+        PageFilters {
+            word: query,
+            spotlights: false,
+            featured_artists: false,
+            mode,
+        },
+    )
+    .await?;
 
     let response = search_result_to_paged_songs(&result, from, org);
     Ok(response)
@@ -170,7 +205,19 @@ pub(super) async fn do_song_promote(
     let org = params.org.unwrap_or(0);
     let search_key = promote_search_key(params);
 
-    let result = get_or_fetch_page(state, &state.promote_chain, search_key, from, "", true, false, mode).await?;
+    let result = get_or_fetch_page(
+        state,
+        &state.promote_chain,
+        &search_key,
+        from,
+        PageFilters {
+            word: String::new(),
+            spotlights: true,
+            featured_artists: false,
+            mode,
+        },
+    )
+    .await?;
 
     let response = search_result_to_paged_songs(&result, from, org);
     Ok(response)
@@ -195,7 +242,9 @@ pub(super) fn search_result_to_paged_songs(
     }
 
     let raw_len = result.mapsets.len() as i32;
-    let songs: Vec<Song> = result.mapsets.iter()
+    let songs: Vec<Song> = result
+        .mapsets
+        .iter()
         .filter(|m| has_supported_beatmaps(m))
         .map(|m| mapset_to_song(m, org))
         .collect();
@@ -315,7 +364,19 @@ pub(super) async fn do_song_friend(
     let org = params.org.unwrap_or(0);
     let search_key = friend_search_key(params);
 
-    let result = get_or_fetch_page(state, &state.friend_chain, search_key, from, "", false, true, MalodyMode::Any).await?;
+    let result = get_or_fetch_page(
+        state,
+        &state.friend_chain,
+        &search_key,
+        from,
+        PageFilters {
+            word: String::new(),
+            spotlights: false,
+            featured_artists: true,
+            mode: MalodyMode::Any,
+        },
+    )
+    .await?;
 
     let response = search_result_to_paged_songs(&result, from, org);
     Ok(response)

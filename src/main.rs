@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::time::Duration;
 
 use tracing::info;
 use tracing_subscriber::EnvFilter;
@@ -26,6 +27,7 @@ async fn main() -> anyhow::Result<()> {
         .client_id(config.malody.osu.client_id.expect("validated"))
         .client_secret(config.malody.osu.client_secret.clone().expect("validated"))
         .ratelimit(5)
+        .timeout(Duration::from_secs(30))
         .build()
         .await?;
     info!("osu! API v2 client initialized");

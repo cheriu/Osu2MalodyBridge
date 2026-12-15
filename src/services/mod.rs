@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use base64::Engine;
 use reqwest::Client as HttpClient;
 use rosu_v2::Osu;
@@ -44,6 +46,9 @@ impl AppState {
                 env!("CARGO_PKG_VERSION"),
                 " (+https://github.com/cheriu/Osu2MalodyBridge)",
             ))
+            .connect_timeout(Duration::from_secs(10))
+            .read_timeout(Duration::from_secs(60))
+            .timeout(Duration::from_secs(300))
             .build()
             .expect("Failed to build HTTP client");
 

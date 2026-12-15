@@ -1,9 +1,14 @@
 use std::fs;
-use std::io::Read;
+use std::io::{self, Read};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
+use axum::body::Bytes;
 use md5::{Digest, Md5};
+use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
 use rosu_v2::prelude::BeatmapExtended;
+use tokio::io::AsyncWriteExt;
+use tokio::sync::mpsc;
 use tracing::info;
 use zip::ZipArchive;
 
@@ -55,23 +60,7 @@ pub(super) async fn do_download_with_entry(
     let osz_filename = format!("{}.osz", mapset_id);
     let osz_path = Path::new(&state.config.malody.server.tmp).join(&osz_filename);
 
-    if !osz_path.exists() {
-        download_osz(state, mapset_id, &osz_path).await?;
-        // Evict oldest .osz files once the cache exceeds the configured size.
-        // The freshly written file has the newest mtime, so it is never evicted.
-        capacity::enforce_osz_capacity(state);
-    } else {
-        capacity::touch_osz(&osz_path);
-        // Validate existing .osz: stale JSON error responses from mirrors
-        if let Ok(bytes) = fs::read(&osz_path) {
-            if bytes.starts_with(b"{") {
-                info!("Removing stale corrupted .osz for mapset {}", mapset_id);
-                fs::remove_file(&osz_path)?;
-                download_osz(state, mapset_id, &osz_path).await?;
-                capacity::enforce_osz_capacity(state);
-            }
-        }
-    }
+    ensure_osz_downloaded(state, mapset_id, &osz_path).await?;
 
     let base_url = api_base_url(&state.config.server);
 
@@ -84,6 +73,47 @@ pub(super) async fn do_download_with_entry(
         api,
         &state.config.malody.server.chart_match,
     )
+}
+
+/// Ensure the cached `.osz` exists and is not a stale JSON error file.
+/// Downloads are serialized per mapset so concurrent requests share one fetch
+/// and never race on the temp file.
+pub(super) async fn ensure_osz_downloaded(
+    state: &AppState,
+    mapset_id: u32,
+    osz_path: &Path,
+) -> anyhow::Result<()> {
+    if osz_path.exists() && !starts_with_json_error(osz_path) {
+        capacity::touch_osz(osz_path);
+        return Ok(());
+    }
+
+    let _guard = state.lock_osz_download(mapset_id).await;
+
+    if osz_path.exists() {
+        if starts_with_json_error(osz_path) {
+            info!("Removing stale corrupted .osz for mapset {}", mapset_id);
+            tokio::fs::remove_file(osz_path).await?;
+        } else {
+            capacity::touch_osz(osz_path);
+            return Ok(());
+        }
+    }
+
+    download_osz(state, mapset_id, osz_path).await?;
+    // Evict oldest .osz files once the cache exceeds the configured size.
+    // The freshly written file has the newest mtime, so it is never evicted.
+    capacity::enforce_osz_capacity(state);
+    Ok(())
+}
+
+/// Stale mirror error responses were written as JSON (`{...}`) instead of a zip.
+fn starts_with_json_error(path: &Path) -> bool {
+    let Ok(mut file) = fs::File::open(path) else {
+        return false;
+    };
+    let mut first = [0u8; 1];
+    matches!(file.read(&mut first), Ok(1)) && first[0] == b'{'
 }
 
 pub(super) fn build_download_items(
@@ -139,7 +169,7 @@ fn auth_suffix(uid: Option<i32>, key: Option<&str>, api: Option<i32>) -> String 
         parts.push(format!("uid={u}"));
     }
     if let Some(k) = key {
-        parts.push(format!("key={k}"));
+        parts.push(format!("key={}", encode_query_value(k)));
     }
     if let Some(a) = api {
         parts.push(format!("api={a}"));
@@ -151,10 +181,22 @@ fn auth_suffix(uid: Option<i32>, key: Option<&str>, api: Option<i32>) -> String 
     }
 }
 
+/// RFC 3986 unreserved characters are left as-is; everything else is
+/// percent-encoded for safe use in a query-string value.
+const QUERY_VALUE: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'.')
+    .remove(b'_')
+    .remove(b'~');
+
+fn encode_query_value(value: &str) -> String {
+    utf8_percent_encode(value, QUERY_VALUE).to_string()
+}
+
 pub(super) fn find_osu_by_checksum<R: Read + std::io::Seek>(
     archive: &mut ZipArchive<R>,
     target_checksum: &str,
-) -> anyhow::Result<Vec<u8>> {
+) -> anyhow::Result<(usize, Vec<u8>)> {
     for i in 0..archive.len() {
         let mut entry = archive.by_index(i)?;
         let name = entry.name().to_lowercase();
@@ -163,7 +205,7 @@ pub(super) fn find_osu_by_checksum<R: Read + std::io::Seek>(
             entry.read_to_end(&mut buf)?;
             let hash = format!("{:x}", Md5::digest(&buf));
             if hash == target_checksum {
-                return Ok(buf);
+                return Ok((i, buf));
             }
         }
     }
@@ -174,7 +216,7 @@ pub(super) fn find_osu_by_checksum<R: Read + std::io::Seek>(
 pub(super) fn find_osu_by_beatmap_id<R: Read + std::io::Seek>(
     archive: &mut ZipArchive<R>,
     target_map_id: u32,
-) -> anyhow::Result<Vec<u8>> {
+) -> anyhow::Result<(usize, Vec<u8>)> {
     for i in 0..archive.len() {
         let mut entry = archive.by_index(i)?;
         let name = entry.name().to_lowercase();
@@ -183,23 +225,33 @@ pub(super) fn find_osu_by_beatmap_id<R: Read + std::io::Seek>(
             entry.read_to_end(&mut buf)?;
             let content = String::from_utf8_lossy(&buf);
             if osu_parser::parse_beatmap_id(&content) == Some(target_map_id as i32) {
-                return Ok(buf);
+                return Ok((i, buf));
             }
         }
     }
     anyhow::bail!("No .osu file with BeatmapID {} in archive", target_map_id)
 }
 
-/// Locate the .osu chart file for `beatmap`, using the configured match mode.
+/// Locate the .osu chart file for `beatmap`, returning its zip entry index
+/// and contents.
+pub(super) fn find_osu_chart_entry<R: Read + std::io::Seek>(
+    archive: &mut ZipArchive<R>,
+    beatmap: &BeatmapCacheEntry,
+    mode: &ChartMatch,
+) -> anyhow::Result<(usize, Vec<u8>)> {
+    match mode {
+        ChartMatch::Md5 => find_osu_by_checksum(archive, &beatmap.checksum),
+        ChartMatch::BeatmapId => find_osu_by_beatmap_id(archive, beatmap.map_id),
+    }
+}
+
+/// Locate the .osu chart contents for `beatmap`, using the configured match mode.
 pub(super) fn find_osu_chart<R: Read + std::io::Seek>(
     archive: &mut ZipArchive<R>,
     beatmap: &BeatmapCacheEntry,
     mode: &ChartMatch,
 ) -> anyhow::Result<Vec<u8>> {
-    match mode {
-        ChartMatch::Md5 => find_osu_by_checksum(archive, &beatmap.checksum),
-        ChartMatch::BeatmapId => find_osu_by_beatmap_id(archive, beatmap.map_id),
-    }
+    Ok(find_osu_chart_entry(archive, beatmap, mode)?.1)
 }
 
 pub(super) fn md5_of_zip_entry(zip_path: &Path, target_name: &str) -> anyhow::Result<String> {
@@ -209,9 +261,16 @@ pub(super) fn md5_of_zip_entry(zip_path: &Path, target_name: &str) -> anyhow::Re
     for i in 0..archive.len() {
         let mut entry = archive.by_index(i)?;
         if entry.name().eq_ignore_ascii_case(target_name) && !entry.is_dir() {
-            let mut buf = Vec::new();
-            entry.read_to_end(&mut buf)?;
-            return Ok(format!("{:x}", Md5::digest(&buf)));
+            let mut hasher = Md5::new();
+            let mut buf = [0u8; 64 * 1024];
+            loop {
+                let n = entry.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                hasher.update(&buf[..n]);
+            }
+            return Ok(format!("{:x}", hasher.finalize()));
         }
     }
     anyhow::bail!("Entry '{}' not found in zip", target_name)
@@ -221,110 +280,186 @@ pub(super) fn md5_of_zip_entry(zip_path: &Path, target_name: &str) -> anyhow::Re
 // Internal: send resource
 // ---------------------------------------------------------------------------
 
+#[derive(Clone, Copy)]
+enum ResourceType {
+    Chart,
+    Audio,
+    Bg,
+}
+
+impl ResourceType {
+    fn parse(value: &str) -> Result<Self, (u16, String)> {
+        match value {
+            "chart" => Ok(Self::Chart),
+            "audio" => Ok(Self::Audio),
+            "bg" => Ok(Self::Bg),
+            _ => Err((400, "Invalid type parameter".into())),
+        }
+    }
+}
+
+struct PreparedResource {
+    archive: ZipArchive<fs::File>,
+    entry_index: usize,
+    filename: String,
+}
+
+pub(super) type ResourceStream = mpsc::Receiver<Result<Bytes, io::Error>>;
+
 pub(super) async fn do_send_resource(
     state: &AppState,
     cid: i32,
     resource_type: &str,
-) -> Result<(Vec<u8>, String), (u16, String)> {
+) -> Result<(ResourceStream, String), (u16, String)> {
+    let kind = ResourceType::parse(resource_type)?;
+
     let beatmap_entry = get_beatmap_entry(state, cid as u32)
         .await
         .map_err(|e| (500, format!("Beatmap not found: {:?}", e)))?;
 
-    let osz_path = Path::new(&state.config.malody.server.tmp)
-        .join(format!("{}.osz", beatmap_entry.mapset_id));
+    let osz_path =
+        Path::new(&state.config.malody.server.tmp).join(format!("{}.osz", beatmap_entry.mapset_id));
 
-    if !osz_path.exists() {
-        return Err((404, "osz file not found".into()));
-    }
+    ensure_osz_downloaded(state, beatmap_entry.mapset_id, &osz_path)
+        .await
+        .map_err(|e| (500, format!("Failed to fetch osz: {:?}", e)))?;
 
-    // Keep track of recent access so the capacity manager evicts LRU first.
-    capacity::touch_osz(&osz_path);
+    let chart_match = state.config.malody.server.chart_match.clone();
+    let osz_path_owned = osz_path.clone();
+    let beatmap_owned = beatmap_entry.clone();
 
-    let file =
-        fs::File::open(&osz_path).map_err(|e| (500, format!("Cannot open osz: {:?}", e)))?;
+    let PreparedResource {
+        archive,
+        entry_index,
+        filename,
+    } = tokio::task::spawn_blocking(move || {
+        prepare_resource(&osz_path_owned, &beatmap_owned, &chart_match, kind)
+    })
+    .await
+    .map_err(|e| (500, format!("Resource task failed: {:?}", e)))??;
+
+    let (tx, rx) = mpsc::channel(8);
+    tokio::task::spawn_blocking(move || {
+        let result = (|| -> io::Result<()> {
+            let mut archive = archive;
+            let mut entry = archive.by_index(entry_index).map_err(zip_io_error)?;
+            let mut buf = vec![0u8; 64 * 1024];
+            loop {
+                let n = entry.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                if tx
+                    .blocking_send(Ok(Bytes::copy_from_slice(&buf[..n])))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            Ok(())
+        })();
+        if let Err(e) = result {
+            let _ = tx.blocking_send(Err(e));
+        }
+    });
+
+    Ok((rx, filename))
+}
+
+fn prepare_resource(
+    osz_path: &Path,
+    beatmap_entry: &BeatmapCacheEntry,
+    mode: &ChartMatch,
+    kind: ResourceType,
+) -> Result<PreparedResource, (u16, String)> {
+    let file = fs::File::open(osz_path).map_err(|e| (500, format!("Cannot open osz: {:?}", e)))?;
     let mut archive =
         ZipArchive::new(file).map_err(|e| (500, format!("Cannot read zip: {:?}", e)))?;
 
-    let osu_content = find_osu_chart(&mut archive, &beatmap_entry, &state.config.malody.server.chart_match)
+    let (chart_index, osu_content) = find_osu_chart_entry(&mut archive, beatmap_entry, mode)
         .map_err(|e| (404, format!("Chart file not found: {:?}", e)))?;
 
-    match resource_type {
-        "chart" => {
+    let (entry_index, filename) = match kind {
+        ResourceType::Chart => {
             let filename = format!("{} R.{}.osu", beatmap_entry.version, beatmap_entry.stars);
-            Ok((osu_content, filename))
+            (chart_index, filename)
         }
-        "audio" => {
+        ResourceType::Audio => {
             let osu_str = String::from_utf8_lossy(&osu_content);
             let audio_name = osu_parser::parse_audio_filename(&osu_str)
-                .ok_or_else(|| (404, "Audio filename not found".into()))?;
-
-            let file =
-                fs::File::open(&osz_path).map_err(|e| (500, format!("{}", e)))?;
-            let mut archive2 =
-                ZipArchive::new(file).map_err(|e| (500, format!("{}", e)))?;
-
-            // Collect all matching entries to detect duplicates
-            let mut matches: Vec<Vec<u8>> = Vec::new();
-            for i in 0..archive2.len() {
-                let mut entry =
-                    archive2.by_index(i).map_err(|e| (500, format!("{}", e)))?;
-                if entry.name().eq_ignore_ascii_case(&audio_name) && !entry.is_dir() {
-                    let mut buf = Vec::new();
-                    entry
-                        .read_to_end(&mut buf)
-                        .map_err(|e| (500, format!("{}", e)))?;
-                    matches.push(buf);
-                }
-            }
-
-            match matches.len() {
-                0 => Err((404, "audio file not found".into())),
-                1 => Ok((matches.into_iter().next().unwrap(), audio_name)),
-                _ => Err((409, "multiple audio file candidates".into())),
-            }
+                .ok_or_else(|| (404, "Audio filename not found".to_string()))?;
+            let index = find_unique_entry(
+                &mut archive,
+                &audio_name,
+                "audio file not found",
+                "multiple audio file candidates",
+            )?;
+            (index, audio_name)
         }
-        "bg" => {
+        ResourceType::Bg => {
             let osu_str = String::from_utf8_lossy(&osu_content);
             let bg_name = osu_parser::parse_background_filename(&osu_str)
-                .ok_or_else(|| (404, "Background filename not found".into()))?;
-
-            let file =
-                fs::File::open(&osz_path).map_err(|e| (500, format!("{}", e)))?;
-            let mut archive2 =
-                ZipArchive::new(file).map_err(|e| (500, format!("{}", e)))?;
-
-            let mut matches: Vec<Vec<u8>> = Vec::new();
-            for i in 0..archive2.len() {
-                let mut entry =
-                    archive2.by_index(i).map_err(|e| (500, format!("{}", e)))?;
-                if entry.name().eq_ignore_ascii_case(&bg_name) && !entry.is_dir() {
-                    let mut buf = Vec::new();
-                    entry
-                        .read_to_end(&mut buf)
-                        .map_err(|e| (500, format!("{}", e)))?;
-                    matches.push(buf);
-                }
-            }
-
-            match matches.len() {
-                0 => Err((404, "bg file not found".into())),
-                1 => Ok((matches.into_iter().next().unwrap(), bg_name)),
-                _ => Err((409, "multiple bg file candidates".into())),
-            }
+                .ok_or_else(|| (404, "Background filename not found".to_string()))?;
+            let index = find_unique_entry(
+                &mut archive,
+                &bg_name,
+                "bg file not found",
+                "multiple bg file candidates",
+            )?;
+            (index, bg_name)
         }
-        _ => Err((400, "Invalid type parameter".into())),
+    };
+
+    Ok(PreparedResource {
+        archive,
+        entry_index,
+        filename,
+    })
+}
+
+fn find_unique_entry(
+    archive: &mut ZipArchive<fs::File>,
+    target_name: &str,
+    missing_message: &str,
+    multiple_message: &str,
+) -> Result<usize, (u16, String)> {
+    let mut found = None;
+    let mut count = 0usize;
+    for i in 0..archive.len() {
+        let entry = archive
+            .by_index(i)
+            .map_err(|e| (500, format!("Cannot read zip entry: {:?}", e)))?;
+        if entry.name().eq_ignore_ascii_case(target_name) && !entry.is_dir() {
+            count += 1;
+            found = Some(i);
+        }
     }
+    match count {
+        0 => Err((404, missing_message.to_string())),
+        1 => Ok(found.unwrap()),
+        _ => Err((409, multiple_message.to_string())),
+    }
+}
+
+fn zip_io_error(error: zip::result::ZipError) -> io::Error {
+    io::Error::other(error)
 }
 
 // ---------------------------------------------------------------------------
 // .osz download helper
 // ---------------------------------------------------------------------------
 
-pub(super) async fn download_osz(state: &AppState, mapset_id: u32, osz_path: &Path) -> anyhow::Result<()> {
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+pub(super) async fn download_osz(
+    state: &AppState,
+    mapset_id: u32,
+    osz_path: &Path,
+) -> anyhow::Result<()> {
     let url = state.config.malody.server.mirror.url_for(mapset_id);
     info!("Downloading .osz from {}", url);
 
-    let response = state.http_client.get(&url).send().await?;
+    let mut response = state.http_client.get(&url).send().await?;
 
     if !response.status().is_success() {
         anyhow::bail!(
@@ -334,41 +469,102 @@ pub(super) async fn download_osz(state: &AppState, mapset_id: u32, osz_path: &Pa
         );
     }
 
-    let bytes = response.bytes().await?;
-
-    // Detect JSON error responses from mirrors (returned instead of binary .osz)
-    if bytes.starts_with(b"{") {
-        let preview = String::from_utf8_lossy(&bytes[..bytes.len().min(200)]);
-        anyhow::bail!("Mirror returned error for mapset {}: {}", mapset_id, preview);
-    }
-
-    // Verify the response looks like a zip file (starts with PK)
-    if !bytes.starts_with(b"PK") {
-        anyhow::bail!(
-            "Downloaded file for mapset {} is not a valid .osz (starts with 0x{:02x}{:02x})",
-            mapset_id,
-            bytes.first().copied().unwrap_or(0),
-            bytes.get(1).copied().unwrap_or(0),
-        );
-    }
-
     let parent = osz_path
         .parent()
         .ok_or_else(|| anyhow::anyhow!("Invalid tmp path"))?;
-    fs::create_dir_all(parent)?;
+    tokio::fs::create_dir_all(parent).await?;
 
-    // Write to a temp file, then atomically rename to the final path.
-    // Prevents concurrent requests from observing a partially-written file
-    // and avoids corruption if the write is interrupted.
-    let tmp_path = osz_path.with_extension("osz.part");
-    // Clean up stale .part from a previous interrupted download
-    let _ = fs::remove_file(&tmp_path);
-    fs::write(&tmp_path, &bytes)?;
-    fs::rename(&tmp_path, osz_path)?;
+    // Unique temp file per attempt; serialized by the per-mapset lock and
+    // atomically renamed into place only after full validation/write.
+    let tmp_path = parent.join(format!(
+        "{}.{}.{}.part",
+        mapset_id,
+        std::process::id(),
+        TMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
 
-    info!("Downloaded .osz for mapset {} ({} bytes)", mapset_id, bytes.len());
+    let result = stream_download_to_file(&mut response, &tmp_path, mapset_id).await;
+    match result {
+        Ok(total) => match tokio::fs::rename(&tmp_path, osz_path).await {
+            Ok(()) => {
+                info!("Downloaded .osz for mapset {} ({} bytes)", mapset_id, total);
+                Ok(())
+            }
+            Err(e) => {
+                let _ = tokio::fs::remove_file(&tmp_path).await;
+                Err(e.into())
+            }
+        },
+        Err(e) => {
+            let _ = tokio::fs::remove_file(&tmp_path).await;
+            Err(e)
+        }
+    }
+}
 
-    Ok(())
+async fn stream_download_to_file(
+    response: &mut reqwest::Response,
+    tmp_path: &Path,
+    mapset_id: u32,
+) -> anyhow::Result<u64> {
+    let mut file: Option<tokio::fs::File> = None;
+    let mut prefix: Vec<u8> = Vec::with_capacity(2);
+    let mut total: u64 = 0;
+
+    while let Some(chunk) = response.chunk().await? {
+        if chunk.is_empty() {
+            continue;
+        }
+        total = total.saturating_add(chunk.len() as u64);
+
+        if let Some(f) = file.as_mut() {
+            f.write_all(&chunk).await?;
+            continue;
+        }
+
+        {
+            let needed = 2usize.saturating_sub(prefix.len());
+            let take = needed.min(chunk.len());
+            prefix.extend_from_slice(&chunk[..take]);
+
+            // Detect JSON error responses from mirrors (returned instead of binary .osz)
+            if prefix.first() == Some(&b'{') {
+                let preview = String::from_utf8_lossy(&chunk[..chunk.len().min(200)]);
+                anyhow::bail!(
+                    "Mirror returned error for mapset {}: {}",
+                    mapset_id,
+                    preview
+                );
+            }
+            if prefix.len() < 2 {
+                continue;
+            }
+            if &prefix[..2] != b"PK" {
+                anyhow::bail!(
+                    "Downloaded file for mapset {} is not a valid .osz (starts with 0x{:02x}{:02x})",
+                    mapset_id,
+                    prefix[0],
+                    prefix[1],
+                );
+            }
+
+            let mut f = tokio::fs::File::create(tmp_path).await?;
+            f.write_all(&prefix).await?;
+            if take < chunk.len() {
+                f.write_all(&chunk[take..]).await?;
+            }
+            file = Some(f);
+        }
+    }
+
+    let Some(mut file) = file else {
+        anyhow::bail!(
+            "Downloaded file for mapset {} is empty or truncated",
+            mapset_id
+        );
+    };
+    file.flush().await?;
+    Ok(total)
 }
 
 // ---------------------------------------------------------------------------
@@ -474,5 +670,146 @@ mod tests {
             default.listen_socket_addr().unwrap(),
             "[::]:8081".parse::<std::net::SocketAddr>().unwrap()
         );
+    }
+
+    #[test]
+    fn auth_suffix_percent_encodes_key() {
+        assert_eq!(
+            auth_suffix(Some(1), Some("a+b/c=d&e"), Some(202310)),
+            "&uid=1&key=a%2Bb%2Fc%3Dd%26e&api=202310"
+        );
+        assert_eq!(auth_suffix(None, None, None), "");
+    }
+
+    #[tokio::test]
+    async fn send_resource_streams_audio_bg_and_chart_from_osz() {
+        use crate::config::Config;
+        use crate::services::test_utils;
+        use std::io::Write;
+
+        let dir = std::env::temp_dir().join(format!(
+            "malody-stream-test-{}-{}",
+            std::process::id(),
+            TMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let osu_content = "osu file format v14\n[General]\nAudioFilename: audio.mp3\n[Events]\n0,0,\"bg.jpg\",0,0\n";
+        let map_id = 910_001u32;
+        let mapset_id = 910_002u32;
+        let osz_path = dir.join(format!("{}.osz", mapset_id));
+
+        {
+            let file = fs::File::create(&osz_path).unwrap();
+            let mut zip = zip::ZipWriter::new(file);
+            let opts = zip::write::SimpleFileOptions::default();
+            zip.start_file("chart.osu", opts).unwrap();
+            zip.write_all(osu_content.as_bytes()).unwrap();
+            zip.start_file("audio.mp3", opts).unwrap();
+            zip.write_all(b"FAKE-AUDIO-BYTES").unwrap();
+            zip.start_file("bg.jpg", opts).unwrap();
+            zip.write_all(b"FAKE-BG-BYTES").unwrap();
+            zip.finish().unwrap();
+        }
+
+        let yaml = format!(
+            "server:\n  port: 0\n  public_base_url: http://localhost:8081\nmalody:\n  server:\n    api: 202310\n    min: 202310\n    welcome: \"\"\n    tmp: \"{}\"\n  osu:\n    clientID: 0\n    clientSecret: \"\"\n",
+            dir.display()
+        );
+        let config: Config = serde_yaml::from_str(&yaml).unwrap();
+        let state = test_utils::dummy_state_with_config(config);
+        state.beatmap_cache.put(
+            map_id,
+            BeatmapCacheEntry {
+                map_id,
+                mapset_id,
+                checksum: format!("{:x}", Md5::digest(osu_content.as_bytes())),
+                version: "4K Normal".into(),
+                stars: 2.5,
+                seconds_total: 60,
+                creator_id: 1,
+            },
+        );
+
+        let expected = [
+            ("audio", "audio.mp3", b"FAKE-AUDIO-BYTES".as_slice()),
+            ("bg", "bg.jpg", b"FAKE-BG-BYTES".as_slice()),
+            ("chart", "4K Normal R.2.5.osu", osu_content.as_bytes()),
+        ];
+        for (resource, expected_name, expected_bytes) in expected {
+            let (mut rx, filename) = do_send_resource(&state, map_id as i32, resource)
+                .await
+                .unwrap();
+            assert_eq!(filename, expected_name);
+            let mut data = Vec::new();
+            while let Some(chunk) = rx.recv().await {
+                data.extend_from_slice(&chunk.unwrap());
+            }
+            assert_eq!(data, expected_bytes, "resource {}", resource);
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    async fn spawn_raw_http_response(raw: Vec<u8>) -> reqwest::Response {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0u8; 2048];
+            let _ = socket.read(&mut request).await;
+            socket.write_all(&raw).await.unwrap();
+            let _ = socket.shutdown().await;
+        });
+        let response = reqwest::Client::new()
+            .get(format!("http://{}/file", addr))
+            .send()
+            .await
+            .unwrap();
+        server.await.unwrap();
+        response
+    }
+
+    #[tokio::test]
+    async fn stream_download_handles_split_prefix_and_rejects_errors() {
+        let dir = std::env::temp_dir().join(format!(
+            "malody-dl-test-{}-{}",
+            std::process::id(),
+            TMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let tmp_path = dir.join("out.part");
+
+        // Chunked response whose first HTTP chunk is just "P".
+        let mut raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+        for part in [b"P".as_slice(), b"Kfake-zip-data".as_slice()] {
+            raw.extend_from_slice(format!("{:x}\r\n", part.len()).as_bytes());
+            raw.extend_from_slice(part);
+            raw.extend_from_slice(b"\r\n");
+        }
+        raw.extend_from_slice(b"0\r\n\r\n");
+        let mut response = spawn_raw_http_response(raw).await;
+        let total = stream_download_to_file(&mut response, &tmp_path, 1)
+            .await
+            .unwrap();
+        assert_eq!(total, 15);
+        assert_eq!(fs::read(&tmp_path).unwrap(), b"PKfake-zip-data");
+        let _ = fs::remove_file(&tmp_path);
+
+        let json = b"{\"error\":\"not found\"}".to_vec();
+        let mut raw =
+            format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", json.len()).into_bytes();
+        raw.extend_from_slice(&json);
+        let mut response = spawn_raw_http_response(raw).await;
+        let err = stream_download_to_file(&mut response, &tmp_path, 1)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("Mirror returned error"));
+        assert!(!tmp_path.exists());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

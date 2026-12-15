@@ -1,9 +1,14 @@
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 
+use axum::body::{Body, Bytes};
 use axum::extract::{Path, Query, State};
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
+use futures_core::Stream;
+use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
 
 use crate::models::*;
 use crate::services::{self, AppState};
@@ -85,14 +90,8 @@ pub async fn download_chart(
         });
     }
     Json(
-        services::download_chart(
-            &state,
-            params.cid,
-            params.uid(),
-            params.key(),
-            params.api(),
-        )
-        .await,
+        services::download_chart(&state, params.cid, params.uid(), params.key(), params.api())
+            .await,
     )
 }
 
@@ -120,45 +119,116 @@ pub async fn send_chart_resource(
     // signature on file fetches. The download endpoint forwards its auth
     // params into the returned file URLs so the client can replay them.
     if let Err(code) = check_auth(&state, params.uid(), params.key(), params.api()) {
-        return (
-            StatusCode::FORBIDDEN,
-            format!("auth failed: code {code}"),
-        )
-            .into_response();
+        return (StatusCode::FORBIDDEN, format!("auth failed: code {code}")).into_response();
     }
 
     match services::send_resource(&state, cid, &params.resource_type).await {
-        Ok((data, filename)) => {
+        Ok((rx, filename)) => {
             let content_type = match params.resource_type.as_str() {
                 "chart" => "text/plain",
                 "audio" => "audio/mpeg",
                 "bg" => "image/jpeg",
                 _ => "application/octet-stream",
             };
+            let body = Body::from_stream(ChannelStream { rx });
             (
                 StatusCode::OK,
                 [
-                    (header::CONTENT_TYPE, content_type),
-                    (
-                        header::CONTENT_DISPOSITION,
-                        &*format!("attachment; filename=\"{}\"", filename),
-                    ),
+                    (header::CONTENT_TYPE, content_type.to_string()),
+                    (header::CONTENT_DISPOSITION, content_disposition(&filename)),
                 ],
-                data,
+                body,
             )
                 .into_response()
         }
-        Err((status_code, message)) => {
-            (StatusCode::from_u16(status_code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR), message).into_response()
-        }
+        Err((status_code, message)) => (
+            StatusCode::from_u16(status_code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+            message,
+        )
+            .into_response(),
     }
 }
 
-fn check_auth(state: &AppState, uid: Option<i32>, key: Option<&str>, api: Option<i32>) -> Result<(), i32> {
+struct ChannelStream {
+    rx: tokio::sync::mpsc::Receiver<Result<Bytes, std::io::Error>>,
+}
+
+impl Stream for ChannelStream {
+    type Item = Result<Bytes, std::io::Error>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        self.rx.poll_recv(cx)
+    }
+}
+
+/// RFC 5987 attr-char: visible ASCII except delimiters; unreserved subset is
+/// left unencoded and everything else is percent-encoded.
+const ATTR_CHAR: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'.')
+    .remove(b'_')
+    .remove(b'~');
+
+/// Build a safe Content-Disposition header: ASCII fallback for old clients plus
+/// RFC 5987 `filename*` for the exact (possibly non-ASCII) filename.
+fn content_disposition(filename: &str) -> String {
+    let fallback: String = filename
+        .chars()
+        .map(|c| {
+            if c.is_ascii_graphic() && !matches!(c, '"' | '\\' | ';') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let fallback = if fallback.chars().all(|c| c == '_') {
+        "file".to_string()
+    } else {
+        fallback
+    };
+    let encoded = utf8_percent_encode(filename, ATTR_CHAR);
+    format!(
+        "attachment; filename=\"{}\"; filename*=UTF-8''{}",
+        fallback, encoded
+    )
+}
+
+fn check_auth(
+    state: &AppState,
+    uid: Option<i32>,
+    key: Option<&str>,
+    api: Option<i32>,
+) -> Result<(), i32> {
     let code = state.verify_client_auth(uid, key, api);
-    if code == 0 { Ok(()) } else { Err(code) }
+    if code == 0 {
+        Ok(())
+    } else {
+        Err(code)
+    }
 }
 
 fn check_list_auth(state: &AppState, params: &ListQueryParams) -> Result<(), i32> {
     check_auth(state, params.uid(), params.key(), params.api())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::content_disposition;
+
+    #[test]
+    fn content_disposition_escapes_header_dangerous_chars() {
+        let value = content_disposition("a\"b\r\n;c.osu");
+        assert!(!value.contains('\r'));
+        assert!(!value.contains('\n'));
+        assert!(value.contains("filename=\"a_b___c.osu\""));
+        assert!(value.contains("filename*=UTF-8''a%22b%0D%0A%3Bc.osu"));
+    }
+
+    #[test]
+    fn content_disposition_encodes_non_ascii_filename() {
+        let value = content_disposition("歌曲.mp3");
+        assert!(value.starts_with("attachment; filename=\"__.mp3\""));
+        assert!(value.contains("filename*=UTF-8''%E6%AD%8C%E6%9B%B2.mp3"));
+    }
 }

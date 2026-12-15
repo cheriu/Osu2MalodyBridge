@@ -3,6 +3,7 @@ use reqwest::Client as HttpClient;
 
 use crate::cache::{BeatmapCache, BeatmapsetCache, SearchChainCache};
 use crate::config::Config;
+use crate::keyed_lock::KeyedLocks;
 
 use super::AppState;
 
@@ -12,6 +13,7 @@ pub fn dummy_state() -> AppState {
     let config_yaml = r#"
 server:
   port: 0
+  public_base_url: "http://localhost:8081"
 malody:
   server:
     api: 202310
@@ -38,6 +40,7 @@ pub fn dummy_state_with_config(config: Config) -> AppState {
         promote_chain: SearchChainCache::new(),
         friend_chain: SearchChainCache::new(),
         malody_pubkey: None,
+        osz_locks: KeyedLocks::new(),
     }
 }
 
@@ -62,6 +65,7 @@ pub async fn live_state() -> Option<AppState> {
     let config_yaml = r#"
 server:
   port: 0
+  public_base_url: "http://localhost:8081"
 malody:
   server:
     api: 202310
@@ -85,5 +89,6 @@ malody:
         promote_chain: SearchChainCache::new(),
         friend_chain: SearchChainCache::new(),
         malody_pubkey: None,
+        osz_locks: KeyedLocks::new(),
     })
 }

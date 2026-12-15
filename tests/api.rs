@@ -22,12 +22,19 @@ async fn server_info_returns_valid_json() {
     let app = test_app(state);
 
     let response = app
-        .oneshot(Request::builder().uri("/api/store/info").body(Body::empty()).unwrap())
+        .oneshot(
+            Request::builder()
+                .uri("/api/store/info")
+                .body(Body::empty())
+                .unwrap(),
+        )
         .await
         .unwrap();
 
     assert_eq!(response.status(), StatusCode::OK);
-    let body = axum::body::to_bytes(response.into_body(), 1024).await.unwrap();
+    let body = axum::body::to_bytes(response.into_body(), 1024)
+        .await
+        .unwrap();
     let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(json["code"], 0);
     assert_eq!(json["api"], 202310);
@@ -51,7 +58,9 @@ async fn song_query_missing_params_returns_error() {
         .unwrap();
 
     assert_eq!(response.status(), StatusCode::OK);
-    let body = axum::body::to_bytes(response.into_body(), 1024).await.unwrap();
+    let body = axum::body::to_bytes(response.into_body(), 1024)
+        .await
+        .unwrap();
     let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(json["code"], -1);
 }
@@ -93,7 +102,9 @@ async fn song_list_malody_only_mode_returns_empty_success() {
         .unwrap();
 
     assert_eq!(response.status(), StatusCode::OK);
-    let body = axum::body::to_bytes(response.into_body(), 1024).await.unwrap();
+    let body = axum::body::to_bytes(response.into_body(), 1024)
+        .await
+        .unwrap();
     let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(json["code"], 0);
     assert_eq!(json["hasMore"], false);
@@ -116,7 +127,9 @@ async fn download_chart_unknown_cid_returns_code_minus_2() {
         .unwrap();
 
     assert_eq!(response.status(), StatusCode::OK);
-    let body = axum::body::to_bytes(response.into_body(), 1024).await.unwrap();
+    let body = axum::body::to_bytes(response.into_body(), 1024)
+        .await
+        .unwrap();
     let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(json["code"], -2);
     assert_eq!(json["cid"], 999999);
@@ -147,6 +160,7 @@ async fn client_auth_rejected_when_verify_enabled_and_params_missing() {
         let yaml = r#"
 server:
   port: 0
+  public_base_url: "http://localhost:8081"
 malody:
   server:
     api: 202310
@@ -175,7 +189,9 @@ malody:
         .unwrap();
 
     assert_eq!(response.status(), StatusCode::OK);
-    let body = axum::body::to_bytes(response.into_body(), 1024).await.unwrap();
+    let body = axum::body::to_bytes(response.into_body(), 1024)
+        .await
+        .unwrap();
     let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(json["code"], -1);
 }
@@ -217,7 +233,9 @@ malody:
         .unwrap();
 
     assert_eq!(response.status(), StatusCode::OK);
-    let body = axum::body::to_bytes(response.into_body(), 1024).await.unwrap();
+    let body = axum::body::to_bytes(response.into_body(), 1024)
+        .await
+        .unwrap();
     let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(json["code"], -1);
 }
@@ -248,11 +266,16 @@ async fn live_search_beatmaps_returns_results() {
         .unwrap();
 
     assert_eq!(response.status(), StatusCode::OK);
-    let body = axum::body::to_bytes(response.into_body(), 10 * 1024).await.unwrap();
+    let body = axum::body::to_bytes(response.into_body(), 10 * 1024)
+        .await
+        .unwrap();
     let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
 
     assert_eq!(json["code"], 0);
-    assert!(!json["data"].as_array().unwrap().is_empty(), "search should return results");
+    assert!(
+        !json["data"].as_array().unwrap().is_empty(),
+        "search should return results"
+    );
     // Verify song structure
     let song = &json["data"][0];
     assert!(song["sid"].as_i64().is_some());
@@ -280,7 +303,9 @@ async fn live_promote_returns_spotlighted_maps() {
         .unwrap();
 
     assert_eq!(response.status(), StatusCode::OK);
-    let body = axum::body::to_bytes(response.into_body(), 10 * 1024).await.unwrap();
+    let body = axum::body::to_bytes(response.into_body(), 10 * 1024)
+        .await
+        .unwrap();
     let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
 
     assert_eq!(json["code"], 0);
@@ -309,7 +334,9 @@ async fn live_charts_returns_beatmap_difficulties() {
         .unwrap();
 
     assert_eq!(response.status(), StatusCode::OK);
-    let body = axum::body::to_bytes(response.into_body(), 10 * 1024).await.unwrap();
+    let body = axum::body::to_bytes(response.into_body(), 10 * 1024)
+        .await
+        .unwrap();
     let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
 
     assert_eq!(json["code"], 0);
@@ -341,7 +368,9 @@ async fn live_download_returns_items_for_valid_beatmap() {
         )
         .await
         .unwrap();
-    let body = axum::body::to_bytes(response.into_body(), 10 * 1024).await.unwrap();
+    let body = axum::body::to_bytes(response.into_body(), 10 * 1024)
+        .await
+        .unwrap();
     let search: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(search["code"], 0, "search should succeed");
 
@@ -354,13 +383,15 @@ async fn live_download_returns_items_for_valid_beatmap() {
         .clone()
         .oneshot(
             Request::builder()
-                .uri(&format!("/api/store/charts?sid={}", sid))
+                .uri(format!("/api/store/charts?sid={}", sid))
                 .body(Body::empty())
                 .unwrap(),
         )
         .await
         .unwrap();
-    let body = axum::body::to_bytes(response.into_body(), 10 * 1024).await.unwrap();
+    let body = axum::body::to_bytes(response.into_body(), 10 * 1024)
+        .await
+        .unwrap();
     let charts: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(charts["code"], 0, "charts should succeed for sid={}", sid);
 
@@ -372,7 +403,7 @@ async fn live_download_returns_items_for_valid_beatmap() {
     let response = app
         .oneshot(
             Request::builder()
-                .uri(&format!("/api/store/download?cid={}", cid))
+                .uri(format!("/api/store/download?cid={}", cid))
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -380,7 +411,9 @@ async fn live_download_returns_items_for_valid_beatmap() {
         .unwrap();
 
     assert_eq!(response.status(), StatusCode::OK);
-    let body = axum::body::to_bytes(response.into_body(), 50 * 1024).await.unwrap();
+    let body = axum::body::to_bytes(response.into_body(), 50 * 1024)
+        .await
+        .unwrap();
     let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
 
     assert_eq!(json["code"], 0, "download should succeed for cid={}", cid);
@@ -412,7 +445,9 @@ async fn live_list_pagination_works() {
         .await
         .unwrap();
 
-    let body = axum::body::to_bytes(response.into_body(), 10 * 1024).await.unwrap();
+    let body = axum::body::to_bytes(response.into_body(), 10 * 1024)
+        .await
+        .unwrap();
     let page1: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(page1["code"], 0);
 
@@ -423,14 +458,16 @@ async fn live_list_pagination_works() {
         let response = app
             .oneshot(
                 Request::builder()
-                    .uri(&format!("/api/store/list?mode=0&word=xi&from={}", next_from))
+                    .uri(format!("/api/store/list?mode=0&word=xi&from={}", next_from))
                     .body(Body::empty())
                     .unwrap(),
             )
             .await
             .unwrap();
 
-        let body = axum::body::to_bytes(response.into_body(), 10 * 1024).await.unwrap();
+        let body = axum::body::to_bytes(response.into_body(), 10 * 1024)
+            .await
+            .unwrap();
         let page2: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(page2["code"], 0);
         assert!(!page2["data"].as_array().unwrap().is_empty());

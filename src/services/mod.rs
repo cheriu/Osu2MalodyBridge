@@ -8,6 +8,7 @@ use tracing::{error, warn};
 
 use crate::cache::{BeatmapCache, BeatmapsetCache, SearchChainCache};
 use crate::config::Config;
+use crate::keyed_lock::{KeyedLockGuard, KeyedLocks};
 use crate::models::*;
 
 mod capacity;
@@ -30,6 +31,9 @@ pub struct AppState {
     pub friend_chain: SearchChainCache,
     /// Parsed Malody RSA public key for uid/key verification.
     malody_pubkey: Option<RsaPublicKey>,
+    /// Serializes .osz downloads per mapset so concurrent requests cannot
+    /// race on the same temp file or duplicate the mirror request.
+    osz_locks: KeyedLocks<u32>,
 }
 
 impl AppState {
@@ -55,14 +59,17 @@ impl AppState {
             promote_chain: SearchChainCache::new(),
             friend_chain: SearchChainCache::new(),
             malody_pubkey,
+            osz_locks: KeyedLocks::new(),
         }
+    }
+
+    pub(crate) async fn lock_osz_download(&self, mapset_id: u32) -> KeyedLockGuard<'_, u32> {
+        self.osz_locks.lock(mapset_id).await
     }
 
     /// Get a reference to the osu! API client. Panics if not initialized (test builds).
     pub(crate) fn osu_client(&self) -> &Osu {
-        self.osu
-            .as_ref()
-            .expect("osu! API client not initialized")
+        self.osu.as_ref().expect("osu! API client not initialized")
     }
 
     /// Returns the osu! client if available; None in test builds without credentials.
@@ -101,8 +108,7 @@ impl AppState {
         if api_val < self.config.malody.server.min {
             warn!(
                 "Client auth: api version {} below minimum {}",
-                api_val,
-                self.config.malody.server.min
+                api_val, self.config.malody.server.min
             );
             return -1;
         }
@@ -150,11 +156,7 @@ fn verify_uid_signature(pubkey: &RsaPublicKey, uid: i32, key: &str) -> bool {
     };
 
     pubkey
-        .verify(
-            rsa::Pkcs1v15Sign::new::<Sha256>(),
-            &digest,
-            &sig_bytes,
-        )
+        .verify(rsa::Pkcs1v15Sign::new::<Sha256>(), &digest, &sig_bytes)
         .is_ok()
 }
 
@@ -322,7 +324,13 @@ pub async fn send_resource(
     state: &AppState,
     cid: i32,
     resource_type: &str,
-) -> Result<(Vec<u8>, String), (u16, String)> {
+) -> Result<
+    (
+        tokio::sync::mpsc::Receiver<Result<axum::body::Bytes, std::io::Error>>,
+        String,
+    ),
+    (u16, String),
+> {
     download::do_send_resource(state, cid, resource_type).await
 }
 

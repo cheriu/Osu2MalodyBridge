@@ -71,7 +71,9 @@ pub(super) fn enforce_osz_capacity(state: &AppState) {
 /// Update the mtime of a cached .osz file so the capacity manager keeps
 /// recently served files (LRU). Errors are ignored.
 pub(super) fn touch_osz(path: &Path) {
-    let Ok(file) = fs::File::open(path) else { return };
+    let Ok(file) = fs::File::open(path) else {
+        return;
+    };
     let _ = file.set_modified(SystemTime::now());
 }
 
@@ -137,6 +139,7 @@ mod tests {
             r#"
 server:
   port: 0
+  public_base_url: "http://localhost:8081"
 malody:
   server:
     api: 202310
@@ -149,10 +152,9 @@ malody:
     clientSecret: ""
 "#
         );
-        let config: Config = serde_yaml::from_str(
-            &yaml.replace("__TMPDIR__", &dir.display().to_string()),
-        )
-        .expect("test config parse");
+        let config: Config =
+            serde_yaml::from_str(&yaml.replace("__TMPDIR__", &dir.display().to_string()))
+                .expect("test config parse");
         dummy_state_with_config(config)
     }
 

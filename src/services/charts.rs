@@ -7,7 +7,11 @@ use crate::models::*;
 // Internal: charts
 // ---------------------------------------------------------------------------
 
-pub(super) async fn do_charts_list(state: &AppState, sid: i32) -> anyhow::Result<PagedResponse<Chart>> {
+pub(super) async fn do_charts_list(
+    state: &AppState,
+    sid: i32,
+    mode: MalodyMode,
+) -> anyhow::Result<PagedResponse<Chart>> {
     let mapset_id = sid as u32;
 
     let mapset = if let Some(cached) = state.beatmapset_cache.get(mapset_id) {
@@ -23,7 +27,7 @@ pub(super) async fn do_charts_list(state: &AppState, sid: i32) -> anyhow::Result
         .as_ref()
         .map(|maps| {
             maps.iter()
-                .filter(|b| b.mode != GameMode::Osu)
+                .filter(|b| b.mode != GameMode::Osu && mode_matches(b.mode, mode))
                 .map(beatmap_ext_to_chart)
                 .collect()
         })
@@ -51,5 +55,24 @@ pub(super) fn beatmap_ext_to_chart(beatmap: &BeatmapExtended) -> Chart {
         chart_type: 1,
         size: 0,
         mode: malody_mode as i32,
+    }
+}
+
+fn mode_matches(game_mode: GameMode, mode: MalodyMode) -> bool {
+    mode == MalodyMode::Any || MalodyMode::from_osu_game_mode(game_mode) == mode
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mode_filter_matches_osu_modes() {
+        assert!(mode_matches(GameMode::Mania, MalodyMode::Key));
+        assert!(mode_matches(GameMode::Taiko, MalodyMode::Taiko));
+        assert!(mode_matches(GameMode::Catch, MalodyMode::Catch));
+        assert!(mode_matches(GameMode::Taiko, MalodyMode::Any));
+        assert!(!mode_matches(GameMode::Mania, MalodyMode::Taiko));
+        assert!(!mode_matches(GameMode::Mania, MalodyMode::Pad));
     }
 }

@@ -2,9 +2,10 @@ use rosu_v2::prelude::GameMode;
 use serde::{Deserialize, Deserializer, Serialize};
 
 /// Malody game mode definitions per the Malody Store API spec.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[repr(i32)]
 pub enum MalodyMode {
+    #[default]
     Any = -1,
     Key = 0,
     Catch = 3,
@@ -58,12 +59,6 @@ impl MalodyMode {
             GameMode::Catch => Self::Catch,
             GameMode::Mania => Self::Key,
         }
-    }
-}
-
-impl Default for MalodyMode {
-    fn default() -> Self {
-        Self::Any
     }
 }
 
@@ -248,9 +243,15 @@ pub struct SongQueryParams {
 }
 
 impl ListQueryParams {
-    pub fn uid(&self) -> Option<i32> { self.uid }
-    pub fn key(&self) -> Option<&str> { self.key.as_deref() }
-    pub fn api(&self) -> Option<i32> { self.api }
+    pub fn uid(&self) -> Option<i32> {
+        self.uid
+    }
+    pub fn key(&self) -> Option<&str> {
+        self.key.as_deref()
+    }
+    pub fn api(&self) -> Option<i32> {
+        self.api
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -268,39 +269,75 @@ pub struct FriendQueryParams {
 }
 
 impl PromoteQueryParams {
-    pub fn uid(&self) -> Option<i32> { self.uid }
-    pub fn key(&self) -> Option<&str> { self.key.as_deref() }
-    pub fn api(&self) -> Option<i32> { self.api }
+    pub fn uid(&self) -> Option<i32> {
+        self.uid
+    }
+    pub fn key(&self) -> Option<&str> {
+        self.key.as_deref()
+    }
+    pub fn api(&self) -> Option<i32> {
+        self.api
+    }
 }
 
 impl FriendQueryParams {
-    pub fn uid(&self) -> Option<i32> { self.uid }
-    pub fn key(&self) -> Option<&str> { self.key.as_deref() }
-    pub fn api(&self) -> Option<i32> { self.api }
+    pub fn uid(&self) -> Option<i32> {
+        self.uid
+    }
+    pub fn key(&self) -> Option<&str> {
+        self.key.as_deref()
+    }
+    pub fn api(&self) -> Option<i32> {
+        self.api
+    }
 }
 
 impl ChartsQueryParams {
-    pub fn uid(&self) -> Option<i32> { self.uid }
-    pub fn key(&self) -> Option<&str> { self.key.as_deref() }
-    pub fn api(&self) -> Option<i32> { self.api }
+    pub fn uid(&self) -> Option<i32> {
+        self.uid
+    }
+    pub fn key(&self) -> Option<&str> {
+        self.key.as_deref()
+    }
+    pub fn api(&self) -> Option<i32> {
+        self.api
+    }
 }
 
 impl DownloadQueryParams {
-    pub fn uid(&self) -> Option<i32> { self.uid }
-    pub fn key(&self) -> Option<&str> { self.key.as_deref() }
-    pub fn api(&self) -> Option<i32> { self.api }
+    pub fn uid(&self) -> Option<i32> {
+        self.uid
+    }
+    pub fn key(&self) -> Option<&str> {
+        self.key.as_deref()
+    }
+    pub fn api(&self) -> Option<i32> {
+        self.api
+    }
 }
 
 impl ResourceQueryParams {
-    pub fn uid(&self) -> Option<i32> { self.uid }
-    pub fn key(&self) -> Option<&str> { self.key.as_deref() }
-    pub fn api(&self) -> Option<i32> { self.api }
+    pub fn uid(&self) -> Option<i32> {
+        self.uid
+    }
+    pub fn key(&self) -> Option<&str> {
+        self.key.as_deref()
+    }
+    pub fn api(&self) -> Option<i32> {
+        self.api
+    }
 }
 
 impl SongQueryParams {
-    pub fn uid(&self) -> Option<i32> { self.uid }
-    pub fn key(&self) -> Option<&str> { self.key.as_deref() }
-    pub fn api(&self) -> Option<i32> { self.api }
+    pub fn uid(&self) -> Option<i32> {
+        self.uid
+    }
+    pub fn key(&self) -> Option<&str> {
+        self.key.as_deref()
+    }
+    pub fn api(&self) -> Option<i32> {
+        self.api
+    }
 }
 
 #[cfg(test)]
@@ -355,7 +392,9 @@ mod tests {
     #[test]
     fn paged_response_serialization() {
         #[derive(Debug, Serialize, PartialEq)]
-        struct TestItem { name: String }
+        struct TestItem {
+            name: String,
+        }
         let resp = PagedResponse {
             code: 0,
             has_more: true,

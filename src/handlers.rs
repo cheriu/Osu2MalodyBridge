@@ -69,7 +69,7 @@ pub async fn charts_list(
             data: vec![],
         });
     }
-    Json(services::charts_list(&state, params.sid).await)
+    Json(services::charts_list(&state, params.sid, params.mode).await)
 }
 
 pub async fn download_chart(

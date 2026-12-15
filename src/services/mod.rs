@@ -262,8 +262,8 @@ pub async fn song_query(state: &AppState, params: &SongQueryParams) -> PagedResp
     }
 }
 
-pub async fn charts_list(state: &AppState, sid: i32) -> PagedResponse<Chart> {
-    match charts::do_charts_list(state, sid).await {
+pub async fn charts_list(state: &AppState, sid: i32, mode: MalodyMode) -> PagedResponse<Chart> {
+    match charts::do_charts_list(state, sid, mode).await {
         Ok(resp) => resp,
         Err(e) => {
             error!("Charts error for sid={}: {:?}", sid, e);

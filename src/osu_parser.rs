@@ -146,7 +146,10 @@ Title:Test Song
 
     #[test]
     fn parse_background_filename_found() {
-        assert_eq!(parse_background_filename(OSU_CONTENT), Some("bg.jpg".into()));
+        assert_eq!(
+            parse_background_filename(OSU_CONTENT),
+            Some("bg.jpg".into())
+        );
     }
 
     #[test]
@@ -177,12 +180,18 @@ Title:Test Song
     #[test]
     fn parse_with_quoted_values() {
         let content = "[General]\nAudioFilename: \"quoted song.mp3\"";
-        assert_eq!(parse_audio_filename(content), Some("quoted song.mp3".into()));
+        assert_eq!(
+            parse_audio_filename(content),
+            Some("quoted song.mp3".into())
+        );
     }
 
     #[test]
     fn background_with_quotes() {
         let content = "[Events]\n0,0,\"background image.png\"";
-        assert_eq!(parse_background_filename(content), Some("background image.png".into()));
+        assert_eq!(
+            parse_background_filename(content),
+            Some("background image.png".into())
+        );
     }
 }

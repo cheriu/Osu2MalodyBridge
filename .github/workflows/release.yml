@@ -9,7 +9,20 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Run tests before packaging
+        run: cargo test --all-targets --all-features --locked
+
   package:
+    needs: test
     strategy:
       fail-fast: false
       matrix:
@@ -62,7 +75,7 @@ jobs:
 
       - name: Build release
         if: matrix.ndk != true
-        run: cargo build --release --target ${{ matrix.target }}
+        run: cargo build --release --locked --target ${{ matrix.target }}
 
       - name: Build release (Android NDK)
         if: matrix.ndk

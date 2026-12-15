@@ -136,10 +136,12 @@ pub(super) fn build_download_items(
 
     let auth = auth_suffix(uid, key, api);
 
+    let chart_hash = format!("{:x}", Md5::digest(&osu_content));
+
     Ok(vec![
         DownloadItem {
             name: chart_filename(&beatmap.version, beatmap.stars),
-            hash: beatmap.checksum.clone(),
+            hash: chart_hash,
             file: format!("{}/{}?type=chart{}", base_url, beatmap.map_id, auth),
         },
         DownloadItem {
@@ -795,6 +797,55 @@ mod tests {
         assert!(err.to_string().contains("Mirror returned error"));
         assert!(!tmp_path.exists());
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn download_items_use_actual_chart_content_hash() {
+        use std::io::Write;
+
+        let dir = std::env::temp_dir().join(format!(
+            "malody-hash-test-{}-{}",
+            std::process::id(),
+            TMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let osz_path = dir.join("1.osz");
+        let osu_content = "osu file format v14\n[General]\nAudioFilename: audio.mp3\n[Events]\n0,0,\"bg.jpg\",0,0\n[Metadata]\nBeatmapID:123\n";
+        {
+            let mut zip = zip::ZipWriter::new(fs::File::create(&osz_path).unwrap());
+            let opts = zip::write::SimpleFileOptions::default();
+            zip.start_file("chart.osu", opts).unwrap();
+            zip.write_all(osu_content.as_bytes()).unwrap();
+            zip.start_file("audio.mp3", opts).unwrap();
+            zip.write_all(b"audio").unwrap();
+            zip.start_file("bg.jpg", opts).unwrap();
+            zip.write_all(b"bg").unwrap();
+            zip.finish().unwrap();
+        }
+        let beatmap = BeatmapCacheEntry {
+            map_id: 123,
+            mapset_id: 1,
+            checksum: "mirror-checksum-differs".into(),
+            version: "4K Normal".into(),
+            stars: 2.5,
+            seconds_total: 60,
+            creator_id: 1,
+        };
+        let items = build_download_items(
+            &osz_path,
+            &beatmap,
+            "http://localhost:8081/api/store",
+            None,
+            None,
+            None,
+            &ChartMatch::BeatmapId,
+        )
+        .unwrap();
+        assert_eq!(
+            items[0].hash,
+            format!("{:x}", Md5::digest(osu_content.as_bytes()))
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -64,7 +64,7 @@ pub(super) async fn ensure_osz_downloaded(
     mapset_id: u32,
     osz_path: &Path,
 ) -> anyhow::Result<()> {
-    if osz_path.exists() && !starts_with_json_error(osz_path) {
+    if osz_path.exists() && is_valid_osz(osz_path) {
         capacity::touch_osz(osz_path);
         return Ok(());
     }
@@ -72,8 +72,11 @@ pub(super) async fn ensure_osz_downloaded(
     let _guard = state.lock_osz_download(mapset_id).await;
 
     if osz_path.exists() {
-        if starts_with_json_error(osz_path) {
-            info!("Removing stale corrupted .osz for mapset {}", mapset_id);
+        if !is_valid_osz(osz_path) {
+            info!(
+                "Removing invalid or stale corrupted .osz for mapset {}",
+                mapset_id
+            );
             tokio::fs::remove_file(osz_path).await?;
         } else {
             capacity::touch_osz(osz_path);
@@ -88,13 +91,30 @@ pub(super) async fn ensure_osz_downloaded(
     Ok(())
 }
 
-/// Stale mirror error responses were written as JSON (`{...}`) instead of a zip.
-fn starts_with_json_error(path: &Path) -> bool {
-    let Ok(mut file) = fs::File::open(path) else {
-        return false;
-    };
-    let mut first = [0u8; 1];
-    matches!(file.read(&mut first), Ok(1)) && first[0] == b'{'
+/// Validate that a cached/downloaded `.osz` is a readable zip with at least
+/// one `.osu` chart entry. Rejects stale JSON error responses and truncated
+/// or corrupt archives that were previously cached permanently.
+fn validate_osz_file(path: &Path) -> anyhow::Result<()> {
+    let file = fs::File::open(path)?;
+    let mut archive = ZipArchive::new(file)
+        .map_err(|e| anyhow::anyhow!("Invalid .osz archive '{}': {}", path.display(), e))?;
+    let has_chart = (0..archive.len()).any(|i| {
+        archive
+            .by_index(i)
+            .map(|entry| !entry.is_dir() && entry.name().to_ascii_lowercase().ends_with(".osu"))
+            .unwrap_or(false)
+    });
+    if !has_chart {
+        anyhow::bail!(
+            "No .osu chart entry found in .osz archive '{}'",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
+fn is_valid_osz(path: &Path) -> bool {
+    validate_osz_file(path).is_ok()
 }
 
 /// Build the chart download filename from osu! metadata while removing
@@ -494,16 +514,19 @@ pub(super) async fn download_osz(
 
     let result = stream_download_to_file(&mut response, &tmp_path, mapset_id).await;
     match result {
-        Ok(total) => match tokio::fs::rename(&tmp_path, osz_path).await {
-            Ok(()) => {
-                info!("Downloaded .osz for mapset {} ({} bytes)", mapset_id, total);
-                Ok(())
+        Ok(total) => {
+            validate_osz_file(&tmp_path)?;
+            match tokio::fs::rename(&tmp_path, osz_path).await {
+                Ok(()) => {
+                    info!("Downloaded .osz for mapset {} ({} bytes)", mapset_id, total);
+                    Ok(())
+                }
+                Err(e) => {
+                    let _ = tokio::fs::remove_file(&tmp_path).await;
+                    Err(e.into())
+                }
             }
-            Err(e) => {
-                let _ = tokio::fs::remove_file(&tmp_path).await;
-                Err(e.into())
-            }
-        },
+        }
         Err(e) => {
             let _ = tokio::fs::remove_file(&tmp_path).await;
             Err(e)
@@ -857,6 +880,44 @@ mod tests {
             items[0].hash,
             format!("{:x}", Md5::digest(osu_content.as_bytes()))
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn invalid_osz_validation_rejects_truncated_and_non_chart_zips() {
+        use std::io::Write;
+
+        let dir = std::env::temp_dir().join(format!(
+            "malody-validate-test-{}-{}",
+            std::process::id(),
+            TMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        let fake = dir.join("fake.osz");
+        fs::write(&fake, b"PK-not-a-real-zip").unwrap();
+        assert!(validate_osz_file(&fake).is_err());
+
+        let empty = dir.join("empty.osz");
+        {
+            let mut zip = zip::ZipWriter::new(fs::File::create(&empty).unwrap());
+            zip.start_file("readme.txt", zip::write::SimpleFileOptions::default())
+                .unwrap();
+            zip.write_all(b"no chart").unwrap();
+            zip.finish().unwrap();
+        }
+        assert!(validate_osz_file(&empty).is_err());
+
+        let valid = dir.join("valid.osz");
+        {
+            let mut zip = zip::ZipWriter::new(fs::File::create(&valid).unwrap());
+            zip.start_file("chart.osu", zip::write::SimpleFileOptions::default())
+                .unwrap();
+            zip.write_all(b"osu file format v14").unwrap();
+            zip.finish().unwrap();
+        }
+        validate_osz_file(&valid).unwrap();
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

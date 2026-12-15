@@ -70,7 +70,7 @@ among them:
 > 
 > `word`, `org`, `mode`, `from` are supported
 > 
-> `lvge`, `lvle` are supported by appending `star>{lvge}` and `star<{lvle}` if provided
+> `lvge`, `lvle` are converted from Malody level integers to osu! star filters (`54` -> `star>5.4`, `542` -> `star>5.42`) and appended to the query when greater than 0
 > 
 > `beta` is ignored
 

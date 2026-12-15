@@ -95,7 +95,7 @@ server:
 
 ### Client Auth
 
-When `verify_client_auth: true`, the server verifies the RSA signature on client `uid`/`key`/`api` parameters, rejecting forged or tampered requests.
+When `verify_client_auth: true`, the server checks that `key` is a valid RSA-SHA256 signature of `uid` and that `api` is at least `min`, rejecting forged or outdated requests.
 
 ## Download
 

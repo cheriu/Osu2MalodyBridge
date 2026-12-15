@@ -43,6 +43,7 @@
 3. 运行服务器：
    - **Linux**: `./osu2malody-store`
    - **Windows**: `osu2malody-store.exe`
+   - **Termux**: `./osu2malody-store`
 
 4. 在 Malody V 中，进入 **设置 → 谱面商店 → 自定义服务器**，填入服务的 `public_base_url`（同设备运行可用 `http://localhost:8081`，Android 跨设备访问需用 `http://<局域网IP>:8081`）。
 
@@ -94,7 +95,7 @@ server:
 
 ### 客户端验证
 
-当 `verify_client_auth: true` 时，服务器会验证 Malody 客户端发来的 `uid`、`key`、`api` 参数的 RSA 签名，拒绝伪造或篡改的请求。
+当 `verify_client_auth: true` 时，服务器会验证 `key` 是否是 `uid` 的有效 RSA-SHA256 签名，并检查 `api` 不低于 `min`，拒绝伪造或版本过旧的请求。
 
 ## 下载
 

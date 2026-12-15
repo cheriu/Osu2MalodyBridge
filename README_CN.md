@@ -50,7 +50,7 @@
 
 ## 配置
 
-所有配置项均在 `application.yml` 中，可通过环境变量覆盖。
+配置位于 `application.yml` 中。以下配置项可通过环境变量覆盖：`CONFIG_PATH`、`OSU_CLIENT_ID`、`OSU_CLIENT_SECRET`、`SERVER_LISTEN_ADDR`、`SERVER_PORT`、`SERVER_PUBLIC_BASE_URL`。
 
 ```yaml
 server:
@@ -75,13 +75,15 @@ malody:
     clientSecret:                   # osu! OAuth Client Secret
 ```
 
+`chart_match: md5`（默认）按 osu! API 的 checksum 查找 `.osu`，使返回的 chart hash 与 osu! API 对齐。`chart_match: beatmap_id` 按 `BeatmapID` 查找，适用于镜像 `.osu` 内容与 osu! API checksum 不一致的情况；此时返回的 chart hash 会对齐实际提供的镜像文件。
+
 ### HTTPS
 
 同时设置 `server.tls_cert` 和 `server.tls_key` 即可启用 HTTPS。
 
 ### 反向代理
 
-`public_base_url` 为必填项，决定客户端访问商店和下载文件使用的公开地址。放在 Nginx 等反向代理后面时，将 `listen_addr` 设为本地监听地址，并将 `public_base_url` 设为外部可访问地址：
+`public_base_url` 为必填项，决定客户端访问商店和下载文件使用的公开地址。启动时只做明显的格式检查，疑似非法时仅输出 warning，服务器仍会启动，请自行确保该地址可被客户端访问。放在 Nginx 等反向代理后面时，将 `listen_addr` 设为本地监听地址，并将 `public_base_url` 设为外部可访问地址：
 
 ```yaml
 server:

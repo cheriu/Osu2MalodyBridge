@@ -51,7 +51,7 @@ This project is inspired by [flben233/OsuToMalodyServer](https://github.com/flbe
 
 ## Configuration
 
-All settings in `application.yml`, overridable via environment variables.
+Settings live in `application.yml`. These values can be overridden via environment variables: `CONFIG_PATH`, `OSU_CLIENT_ID`, `OSU_CLIENT_SECRET`, `SERVER_LISTEN_ADDR`, `SERVER_PORT`, and `SERVER_PUBLIC_BASE_URL`.
 
 ```yaml
 server:
@@ -76,13 +76,15 @@ malody:
     clientSecret:                   # osu! OAuth Client Secret
 ```
 
+`chart_match: md5` (default) locates the `.osu` matching the osu! API checksum, keeping the advertised chart hash aligned with osu! API. `chart_match: beatmap_id` locates it by `BeatmapID` and is intended for mirrors whose `.osu` content differs from the osu! API checksum; the returned chart hash then matches the actual served mirror file.
+
 ### HTTPS
 
 Set both `tls_cert` and `tls_key` to enable HTTPS.
 
 ### Reverse Proxy
 
-`public_base_url` is required and defines the origin clients use for both store requests and file downloads. When running behind Nginx (or another proxy), set `listen_addr` to the local bind address and `public_base_url` to the externally reachable origin:
+`public_base_url` is required and defines the origin clients use for both store requests and file downloads. It is only checked for obvious format problems and logs a warning if it looks invalid; the server still starts, so ensure the value is reachable from clients. When running behind Nginx (or another proxy), set `listen_addr` to the local bind address and `public_base_url` to the externally reachable origin:
 
 ```yaml
 server:

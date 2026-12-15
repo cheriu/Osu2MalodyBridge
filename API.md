@@ -157,6 +157,8 @@ See the return structure of **song list**
 
 > [!NOTE]
 > implemented
+> `mode` filtering is supported. `beta`, `from`, and `promote` are accepted but currently ignored.
+> `type` is fixed to `1` (Beta), `size` is fixed to `0`, and `creator` contains the numeric creator uid as a string.
 
 **API**: GET ​​/api​/store​/charts
 
@@ -224,11 +226,11 @@ The client will display the result in the song list, so although the result usua
 **Purpose**: Get the download information of the specified chart
 
 > [!NOTE]
-> implemented
+> implemented.
+> The chart item hash is the MD5 of the bytes actually served. With `chart_match: md5` (default), the `.osu` is selected by the osu! API checksum so the hash aligns with osu! API. With `chart_match: beatmap_id`, a mirror `.osu` whose checksum differs from osu! API may be served; the returned hash is then the actual mirror file MD5. Some beatmaps from mirrors have different checksums from osu! API and are refused when `chart_match: md5`.
 
 > [!CAUTION]
-> some beatmaps from mirror have different checksum from osu! api,
-> these beatmaps are refused if `chart_match` set to `md5`.
+> Current implementation also returns `code: -2` when download lookup/preparation fails, not only when the cid does not exist.
 
 **API**: GET ​​/api​/store​/download
 
@@ -262,3 +264,15 @@ among them:
 **Purpose**: Serve downloadable chart resources to clients
 
 **API**: GET ​​/api​/store​/{cid}?type=[bg|chart|audio]
+
+**Parameters**
+| Parameters | Type | Meaning | Default Value |
+| ---- | ---- | ---- | ---- |
+| type | string | resource type: `bg`, `chart`, or `audio` | required |
+| uid | int | client user id (checked when `verify_client_auth` is enabled) | |
+| key | string | client signature key (checked when `verify_client_auth` is enabled) | |
+| api | int | client API version (checked when `verify_client_auth` is enabled) | |
+
+**Return structure**
+
+Success returns the resource binary stream with `Content-Type` derived from the filename and a `Content-Disposition: attachment` header using the sanitized filename. Errors use a non-2xx HTTP status. When `verify_client_auth` is enabled, the `uid`/`key`/`api` parameters generated in the download URLs must also be valid for resource requests.

@@ -1,4 +1,7 @@
 /// Utilities for tests — creates AppState without needing real osu! credentials.
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
 use reqwest::Client as HttpClient;
 
 use crate::cache::{BeatmapCache, BeatmapsetCache, SearchChainCache};
@@ -41,6 +44,7 @@ pub fn dummy_state_with_config(config: Config) -> AppState {
         friend_chain: SearchChainCache::new(),
         malody_pubkey: None,
         osz_locks: KeyedLocks::new(),
+        active_oszs: Arc::new(Mutex::new(HashMap::new())),
     }
 }
 
@@ -90,5 +94,6 @@ malody:
         friend_chain: SearchChainCache::new(),
         malody_pubkey: None,
         osz_locks: KeyedLocks::new(),
+        active_oszs: Arc::new(Mutex::new(HashMap::new())),
     })
 }

@@ -37,6 +37,7 @@ pub(super) async fn do_download_with_entry(
     api: Option<i32>,
 ) -> anyhow::Result<Vec<DownloadItem>> {
     let mapset_id = beatmap_entry.mapset_id;
+    let _lease = state.acquire_osz(mapset_id);
 
     let osz_filename = format!("{}.osz", mapset_id);
     let osz_path = Path::new(&state.config.malody.server.tmp).join(&osz_filename);
@@ -342,6 +343,7 @@ pub(super) async fn do_send_resource(
     let beatmap_entry = get_beatmap_entry(state, cid as u32)
         .await
         .map_err(|e| (500, format!("Beatmap not found: {:?}", e)))?;
+    let lease = state.acquire_osz(beatmap_entry.mapset_id);
 
     let osz_path =
         Path::new(&state.config.malody.server.tmp).join(format!("{}.osz", beatmap_entry.mapset_id));
@@ -366,6 +368,7 @@ pub(super) async fn do_send_resource(
 
     let (tx, rx) = mpsc::channel(8);
     tokio::task::spawn_blocking(move || {
+        let _lease = lease;
         let result = (|| -> io::Result<()> {
             let mut archive = archive;
             let mut entry = archive.by_index(entry_index).map_err(zip_io_error)?;

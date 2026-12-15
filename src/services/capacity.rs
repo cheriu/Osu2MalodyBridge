@@ -43,6 +43,11 @@ pub(super) fn enforce_osz_capacity(state: &AppState) {
         if total.saturating_sub(freed) <= limit {
             break;
         }
+        if f.mapset_id
+            .is_some_and(|mapset_id| state.is_osz_active(mapset_id))
+        {
+            continue;
+        }
         match fs::remove_file(&f.path) {
             Ok(()) => {
                 freed += f.size;
@@ -108,6 +113,7 @@ pub(super) fn cleanup_stale_parts(tmp_dir: &str) {
 
 struct OszFile {
     path: std::path::PathBuf,
+    mapset_id: Option<u32>,
     size: u64,
     modified: SystemTime,
 }
@@ -130,8 +136,13 @@ fn scan_osz_files(tmp_dir: &str) -> anyhow::Result<Vec<OszFile>> {
         if !meta.is_file() {
             continue;
         }
+        let mapset_id = path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .and_then(|stem| stem.parse().ok());
         files.push(OszFile {
             path,
+            mapset_id,
             size: meta.len(),
             modified: meta.modified().unwrap_or(SystemTime::UNIX_EPOCH),
         });
@@ -269,6 +280,26 @@ malody:
         assert!(osz.exists());
         assert!(!part.exists());
         assert!(keep.exists());
+
+        clean_dir(&dir);
+    }
+
+    #[test]
+    fn active_osz_is_protected_from_eviction() {
+        let dir = test_dir("active_protected");
+        clean_dir(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let active = write_fake_osz(&dir, "1.osz", 100, 1000);
+        let other = write_fake_osz(&dir, "2.osz", 200, 500);
+
+        let state = state_with_limit(&dir, 150);
+        let lease = state.acquire_osz(1);
+        enforce_osz_capacity(&state);
+        assert!(active.exists(), "active osz must not be evicted");
+        assert!(!other.exists(), "inactive osz should be evicted");
+        drop(lease);
+        assert!(!state.is_osz_active(1));
 
         clean_dir(&dir);
     }

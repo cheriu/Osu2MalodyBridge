@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use base64::Engine;
@@ -36,6 +38,26 @@ pub struct AppState {
     /// Serializes .osz downloads per mapset so concurrent requests cannot
     /// race on the same temp file or duplicate the mirror request.
     osz_locks: KeyedLocks<u32>,
+    /// Reference counts for .osz files currently being prepared or streamed,
+    /// so capacity eviction does not delete them underneath an active request.
+    active_oszs: Arc<Mutex<HashMap<u32, usize>>>,
+}
+
+pub(crate) struct OszLease {
+    active_oszs: Arc<Mutex<HashMap<u32, usize>>>,
+    mapset_id: u32,
+}
+
+impl Drop for OszLease {
+    fn drop(&mut self) {
+        let mut map = self.active_oszs.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(count) = map.get_mut(&self.mapset_id) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                map.remove(&self.mapset_id);
+            }
+        }
+    }
 }
 
 impl AppState {
@@ -66,11 +88,29 @@ impl AppState {
             friend_chain: SearchChainCache::new(),
             malody_pubkey,
             osz_locks: KeyedLocks::new(),
+            active_oszs: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
     pub(crate) async fn lock_osz_download(&self, mapset_id: u32) -> KeyedLockGuard<'_, u32> {
         self.osz_locks.lock(mapset_id).await
+    }
+
+    pub(crate) fn acquire_osz(&self, mapset_id: u32) -> OszLease {
+        let mut map = self.active_oszs.lock().unwrap_or_else(|e| e.into_inner());
+        *map.entry(mapset_id).or_insert(0) += 1;
+        OszLease {
+            active_oszs: Arc::clone(&self.active_oszs),
+            mapset_id,
+        }
+    }
+
+    pub(crate) fn is_osz_active(&self, mapset_id: u32) -> bool {
+        self.active_oszs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&mapset_id)
+            .is_some_and(|&count| count > 0)
     }
 
     /// Get a reference to the osu! API client. Panics if not initialized (test builds).
